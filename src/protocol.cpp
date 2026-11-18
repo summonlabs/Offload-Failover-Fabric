@@ -772,8 +772,15 @@ std::optional<Socket> Socket::listen_on(const std::string& host, u16 port, u16& 
       continue;
     }
     int reuse = 1;
+#if defined(_WIN32)
+    // SO_REUSEADDR on Windows lets a second socket bind a port that is still
+    // listening; exclusive use makes that second bind fail instead.
+    (void)::setsockopt(handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       reinterpret_cast<const char*>(&reuse), static_cast<int>(sizeof(reuse)));
+#else
     (void)::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR,
                        reinterpret_cast<const char*>(&reuse), static_cast<int>(sizeof(reuse)));
+#endif
     if (::bind(handle, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == 0 &&
         ::listen(handle, SOMAXCONN) == 0) {
       break;

@@ -429,6 +429,21 @@ std::string failover_body(off::u64 evidence, bool authorized) {
   return std::string(buffer.begin(), buffer.end());
 }
 
+OFF_TEST(process, a_second_listener_cannot_take_a_listening_port) {
+  // Sockets need the platform's socket runtime for the life of the case.
+  off::SocketRuntime runtime;
+  off::u16 port = 0;
+  std::string error;
+  const std::optional<off::Socket> first = off::Socket::listen_on("127.0.0.1", 0, port, error);
+  OFF_REQUIRE(first.has_value());
+  OFF_CHECK(port != 0);
+  off::u16 second_port = 0;
+  const std::optional<off::Socket> second =
+      off::Socket::listen_on("127.0.0.1", port, second_port, error);
+  // Two fabrics must never share one listening port: the second bind fails.
+  OFF_CHECK(!second.has_value());
+}
+
 OFF_TEST(process, daemon_serves_a_full_recovery_over_real_sockets) {
   const std::filesystem::path store = unique_directory("process-recovery");
   Daemon daemon;

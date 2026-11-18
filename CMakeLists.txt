@@ -143,6 +143,8 @@ endif()
 if(OFF_ASAN_AVAILABLE)
   if(MSVC)
     target_compile_options(offload_failover_fabric PUBLIC /fsanitize=address /Zi)
+    # /DEBUG: linking sanitizer objects without it gives LNK4302.
+    target_link_options(offload_failover_fabric PUBLIC /INCREMENTAL:NO /DEBUG)
   else()
     target_compile_options(offload_failover_fabric PUBLIC -fsanitize=address -fno-omit-frame-pointer)
     target_link_options(offload_failover_fabric PUBLIC -fsanitize=address)
