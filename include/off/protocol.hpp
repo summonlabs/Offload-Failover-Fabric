@@ -5,6 +5,7 @@
 // Licensed under the Apache License, Version 2.0.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -128,7 +129,9 @@ class Socket {
 
   [[nodiscard]] bool valid() const noexcept;
   void close() noexcept;
-  /// Closes from another thread to unblock a blocking accept or receive.
+  /// Ends a blocking accept or receive from another thread. The handle stays
+  /// open until its owner closes it: a closed number may be in use again by the
+  /// time the blocked call looks at it.
   void interrupt() noexcept;
 
   [[nodiscard]] static std::optional<Socket> listen_on(const std::string& host, u16 port,
@@ -147,6 +150,7 @@ class Socket {
   explicit Socket(std::uintptr_t handle) : handle_(handle) {}
 
   std::uintptr_t handle_{0};
+  std::atomic<bool> interrupted_{false};
 };
 
 /// Blocking frame channel over a socket.

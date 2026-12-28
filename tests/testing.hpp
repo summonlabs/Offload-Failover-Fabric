@@ -37,6 +37,9 @@ struct Registrar {
 /// failing cases.
 int run_all(const std::string& filter);
 
+/// Runs the one case of that name. Returns 2 when there is none.
+int run_case(const std::string& name);
+
 }  // namespace offtest
 
 #define OFF_TEST(suite, name)                                                     \

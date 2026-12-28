@@ -126,6 +126,8 @@ set_target_properties(offload_failover_fabric PROPERTIES
   WINDOWS_EXPORT_ALL_SYMBOLS ON
   DEFINE_SYMBOL offload_failover_fabric_EXPORTS)
 
+find_package(Threads REQUIRED)
+target_link_libraries(offload_failover_fabric PUBLIC Threads::Threads)
 if(WIN32)
   target_link_libraries(offload_failover_fabric PUBLIC ws2_32)
 endif()
@@ -209,6 +211,25 @@ if(BUILD_TESTING)
       WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
       TIMEOUT 0)
   endif()
+
+  # One program per subject of the contract.
+  foreach(subject IN ITEMS model store qualify recovery restart transport tool)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/test_contract_${subject}.cpp" AND
+       (OFF_BUILD_TOOLS OR NOT subject STREQUAL "tool"))
+      add_executable(test_contract_${subject}
+        tests/harness.cpp tests/test_main.cpp tests/contract/test_contract_${subject}.cpp)
+      target_include_directories(test_contract_${subject} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      target_link_libraries(test_contract_${subject} PRIVATE offload_failover_fabric off_warnings)
+      set_target_properties(test_contract_${subject} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF)
+      if(OFF_BUILD_TOOLS)
+        add_dependencies(test_contract_${subject} offd off)
+      endif()
+      add_test(NAME test_contract_${subject} COMMAND test_contract_${subject})
+      set_tests_properties(test_contract_${subject} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+  endforeach()
 
   if(OFF_BUILD_DOWNSTREAM_EXAMPLE)
     add_subdirectory(examples/downstream)

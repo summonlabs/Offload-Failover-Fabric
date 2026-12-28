@@ -130,6 +130,8 @@ class Store {
 
  private:
   void close() noexcept;
+  /// Removes what a failed commit may have left behind the last complete one.
+  [[nodiscard]] Reason take_back();
 
   Options options_{};
   std::FILE* journal_{nullptr};

@@ -39,9 +39,7 @@ constexpr std::array<char, 16> kHexDigits = {'0', '1', '2', '3', '4', '5', '6', 
   return -1;
 }
 
-constexpr u64 kFnvOffsetA = 0xcbf29ce484222325ULL;
 constexpr u64 kFnvPrime = 0x00000100000001B3ULL;
-constexpr u64 kFnvOffsetB = 0x9e3779b97f4a7c15ULL;
 constexpr u64 kFnvPrimeB = 0x00000100000001B5ULL;
 
 }  // namespace

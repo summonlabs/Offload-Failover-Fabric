@@ -87,6 +87,12 @@ struct RequestCacheEntry {
   u32 plan_step_mask{0};
   Digest response_digest{};
   LogicalTick recorded{};
+  /// What was asked and when it was decided. A key names one request; another
+  /// request under the same key must not get this answer. An entry read from a
+  /// snapshot has no fingerprint, and no service when its attempt is gone.
+  ServiceName service{};
+  Digest fingerprint{};
+  CoordinatorEpoch epoch{};
 };
 
 struct ServiceRuntime {
@@ -208,10 +214,10 @@ class CancelRegistry {
   /// Drops an entry that never reached a commit. A refused decision must not
   /// keep its key reserved, otherwise a retry would be reported as a protocol
   /// violation instead of replaying the recorded decision.
-  void release_if_active(RequestKey key) {
+  void release_uncommitted(RequestKey key) {
     std::lock_guard<std::mutex> guard(mutex_);
     const auto it = requests_.find(key);
-    if (it != requests_.end() && it->second == CancelPhase::Active) {
+    if (it != requests_.end() && it->second != CancelPhase::Committed) {
       requests_.erase(it);
       std::erase(order_, key);
     }
@@ -237,9 +243,10 @@ class CancelRegistry {
     return was_cancelled;
   }
 
-  void finish(RequestKey key) {
+  void clear() {
     std::lock_guard<std::mutex> guard(mutex_);
-    requests_.erase(key);
+    requests_.clear();
+    order_.clear();
   }
 
   /// Returns true when the cancellation was recorded. Sets too_late when the
@@ -294,16 +301,22 @@ class CancelRegistry {
 
  private:
   /// Evicts settled entries in arrival order. Entries that are still active are
-  /// left alone; they are released by release_if_active when their operation
+  /// left alone; they are released by release_uncommitted when their operation
   /// finishes without committing.
   void trim() {
-    while (!order_.empty() && requests_.size() >= capacity_) {
+    for (std::size_t left = order_.size(); left > 0 && requests_.size() >= capacity_; --left) {
       const RequestKey oldest = order_.front();
       order_.pop_front();
       const auto it = requests_.find(oldest);
-      if (it != requests_.end() && it->second != CancelPhase::Active) {
-        requests_.erase(it);
+      if (it == requests_.end()) {
+        continue;
       }
+      if (it->second == CancelPhase::Active) {
+        // It settles later and has to be found then.
+        order_.push_back(oldest);
+        continue;
+      }
+      requests_.erase(it);
     }
   }
 
@@ -368,8 +381,10 @@ class IntentQueue {
     ready_.notify_all();
   }
 
+  /// Starts empty: what an earlier run left here was issued under its epoch.
   void reopen() {
     std::lock_guard<std::mutex> guard(mutex_);
+    queue_.clear();
     closed_ = false;
   }
 
@@ -726,6 +741,106 @@ bool decode_stats(CanonicalReader& reader, FabricStats& stats) {
 // Full-state snapshot codec
 // ---------------------------------------------------------------------------
 
+void encode_request_entry(CanonicalWriter& writer, const RequestCacheEntry& entry) {
+  writer.put_u8(static_cast<u8>(entry.kind));
+  writer.put_u16(static_cast<u16>(entry.outcome));
+  writer.put_bool(entry.accepted);
+  writer.put_bool(entry.duplicate);
+  writer.put_u64(entry.attempt.value());
+  writer.put_u64(entry.generation.value());
+  writer.put_u64(entry.fence.value());
+  writer.put_u64(entry.lease_term.value());
+  writer.put_u64(entry.policy_generation.value());
+  writer.put_u64(entry.topology_generation.value());
+  encode(writer, entry.from);
+  encode(writer, entry.to);
+  writer.put_bool(entry.has_intent);
+  writer.put_u32(entry.plan_step_mask);
+  encode_digest(writer, entry.response_digest);
+  writer.put_u64(entry.recorded.value());
+}
+
+bool decode_request_entry(CanonicalReader& reader, RequestCacheEntry& entry) {
+  u8 kind = 0;
+  u16 outcome = 0;
+  if (!reader.get_u8(kind) || !reader.get_u16(outcome)) {
+    return false;
+  }
+  if (!enum_valid(kind, 7)) {
+    reader.fail(Reason::UnsupportedSemantics);
+    return false;
+  }
+  if (reason_code_text(static_cast<Reason>(outcome)) == "UNRECOGNIZED_REASON") {
+    reader.fail(Reason::UnsupportedSemantics);
+    return false;
+  }
+  entry.kind = static_cast<RequestKind>(kind);
+  entry.outcome = static_cast<Reason>(outcome);
+  u64 attempt_raw = 0;
+  u64 generation_raw = 0;
+  u64 fence_raw = 0;
+  u64 lease_raw = 0;
+  u64 policy_raw = 0;
+  u64 topology_raw = 0;
+  u64 recorded_raw = 0;
+  if (!reader.get_bool(entry.accepted) || !reader.get_bool(entry.duplicate) ||
+      !reader.get_u64(attempt_raw) || !reader.get_u64(generation_raw) ||
+      !reader.get_u64(fence_raw) || !reader.get_u64(lease_raw) ||
+      !reader.get_u64(policy_raw) || !reader.get_u64(topology_raw) ||
+      !decode(reader, entry.from) || !decode(reader, entry.to) ||
+      !reader.get_bool(entry.has_intent) || !reader.get_u32(entry.plan_step_mask) ||
+      !reader.get_u64(entry.response_digest.hi) || !reader.get_u64(entry.response_digest.lo) ||
+      !reader.get_u64(recorded_raw)) {
+    return false;
+  }
+  entry.attempt = make_attempt_id(attempt_raw);
+  entry.generation = FailoverGeneration::from_value(generation_raw);
+  entry.fence = FenceToken::from_value(fence_raw);
+  entry.lease_term = LeaseTerm::from_value(lease_raw);
+  entry.policy_generation = PolicyGeneration::from_value(policy_raw);
+  entry.topology_generation = TopologyGeneration::from_value(topology_raw);
+  entry.recorded = LogicalTick::from_value(recorded_raw);
+  return true;
+}
+
+/// What a keyed request asks for, without its key.
+Digest fingerprint_of(const FailoverRequest& request) {
+  CanonicalWriter writer;
+  encode_name(writer, request.service);
+  writer.put_u8(static_cast<u8>(request.trigger));
+  writer.put_u64(request.evidence.value());
+  encode_name(writer, request.requester);
+  writer.put_bool(request.operator_authorized);
+  return writer.digest();
+}
+
+Digest fingerprint_of(const PlacementRequest& request) {
+  CanonicalWriter writer;
+  encode_name(writer, request.service);
+  encode_name(writer, request.target);
+  encode_name(writer, request.requester);
+  return writer.digest();
+}
+
+Digest fingerprint_of(const AmbiguityResolution& request) {
+  CanonicalWriter writer;
+  encode_name(writer, request.service);
+  writer.put_u64(request.evidence.value());
+  writer.put_bool(request.confirm_failure);
+  encode_name(writer, request.resolved_by);
+  return writer.digest();
+}
+
+Digest fingerprint_of(const FailbackRequest& request) {
+  CanonicalWriter writer;
+  encode_name(writer, request.service);
+  encode_name(writer, request.preferred_target);
+  encode_gen(writer, request.observed_topology_generation);
+  encode_gen(writer, request.observed_policy_generation);
+  encode_name(writer, request.requester);
+  return writer.digest();
+}
+
 void encode_state(CanonicalWriter& writer, const State& state) {
   writer.put_u16(kCanonicalSchemaVersion);
   writer.put_u64(state.epoch.value());
@@ -806,22 +921,7 @@ void encode_state(CanonicalWriter& writer, const State& state) {
   if (writer.put_count(state.request_cache.size())) {
     for (const auto& entry : state.request_cache) {
       encode_request_key(writer, entry.first);
-      writer.put_u8(static_cast<u8>(entry.second.kind));
-      writer.put_u16(static_cast<u16>(entry.second.outcome));
-      writer.put_bool(entry.second.accepted);
-      writer.put_bool(entry.second.duplicate);
-      writer.put_u64(entry.second.attempt.value());
-      writer.put_u64(entry.second.generation.value());
-      writer.put_u64(entry.second.fence.value());
-      writer.put_u64(entry.second.lease_term.value());
-      writer.put_u64(entry.second.policy_generation.value());
-      writer.put_u64(entry.second.topology_generation.value());
-      encode(writer, entry.second.from);
-      encode(writer, entry.second.to);
-      writer.put_bool(entry.second.has_intent);
-      writer.put_u32(entry.second.plan_step_mask);
-      encode_digest(writer, entry.second.response_digest);
-      writer.put_u64(entry.second.recorded.value());
+      encode_request_entry(writer, entry.second);
     }
   }
   encode_stats(writer, state.stats);
@@ -1100,49 +1200,10 @@ bool decode_state(CanonicalReader& reader, State& state, const FabricConfig& con
   for (std::size_t index = 0; index < count; ++index) {
     RequestKey key;
     RequestCacheEntry entry;
-    u8 kind = 0;
-    u16 outcome = 0;
-    if (!decode_request_key(reader, key) || !reader.get_u8(kind) || !reader.get_u16(outcome)) {
+    if (!decode_request_key(reader, key) || !decode_request_entry(reader, entry)) {
       reader.pop_depth();
       return false;
     }
-    if (!enum_valid(kind, 7)) {
-      reader.fail(Reason::UnsupportedSemantics);
-      reader.pop_depth();
-      return false;
-    }
-    if (reason_code_text(static_cast<Reason>(outcome)) == "UNRECOGNIZED_REASON") {
-      reader.fail(Reason::UnsupportedSemantics);
-      reader.pop_depth();
-      return false;
-    }
-    entry.kind = static_cast<RequestKind>(kind);
-    entry.outcome = static_cast<Reason>(outcome);
-    u64 attempt_raw = 0;
-    u64 generation_raw = 0;
-    u64 fence_raw = 0;
-    u64 lease_raw = 0;
-    u64 policy_raw = 0;
-    u64 topology_raw = 0;
-    u64 recorded_raw = 0;
-    if (!reader.get_bool(entry.accepted) || !reader.get_bool(entry.duplicate) ||
-        !reader.get_u64(attempt_raw) || !reader.get_u64(generation_raw) ||
-        !reader.get_u64(fence_raw) || !reader.get_u64(lease_raw) ||
-        !reader.get_u64(policy_raw) || !reader.get_u64(topology_raw) ||
-        !decode(reader, entry.from) || !decode(reader, entry.to) ||
-        !reader.get_bool(entry.has_intent) || !reader.get_u32(entry.plan_step_mask) ||
-        !reader.get_u64(entry.response_digest.hi) || !reader.get_u64(entry.response_digest.lo) ||
-        !reader.get_u64(recorded_raw)) {
-      reader.pop_depth();
-      return false;
-    }
-    entry.attempt = make_attempt_id(attempt_raw);
-    entry.generation = FailoverGeneration::from_value(generation_raw);
-    entry.fence = FenceToken::from_value(fence_raw);
-    entry.lease_term = LeaseTerm::from_value(lease_raw);
-    entry.policy_generation = PolicyGeneration::from_value(policy_raw);
-    entry.topology_generation = TopologyGeneration::from_value(topology_raw);
-    entry.recorded = LogicalTick::from_value(recorded_raw);
     if (!state.request_cache.emplace(key, entry).second) {
       reader.fail(Reason::DuplicateIdentity);
       reader.pop_depth();
@@ -1151,8 +1212,35 @@ bool decode_state(CanonicalReader& reader, State& state, const FabricConfig& con
     state.request_order.push_back(key);
   }
   reader.pop_depth();
-
-  return decode_stats(reader, state.stats);
+  if (!decode_stats(reader, state.stats)) {
+    return false;
+  }
+  // The snapshot is ordered by key. Eviction goes by arrival, the newest failure
+  // of a service is the one that arrived last, and a cached decision belongs to
+  // the service and the epoch of its attempt.
+  std::stable_sort(state.failure_order.begin(), state.failure_order.end(),
+                   [&state](const EvidenceId& left, const EvidenceId& right) {
+                     return state.failures[left].provenance.tick <
+                            state.failures[right].provenance.tick;
+                   });
+  for (const EvidenceId& id : state.failure_order) {
+    state.latest_failure[state.failures[id].service] = id;
+  }
+  std::stable_sort(state.request_order.begin(), state.request_order.end(),
+                   [&state](const RequestKey& left, const RequestKey& right) {
+                     return state.request_cache[left].recorded < state.request_cache[right].recorded;
+                   });
+  for (const auto& service : state.services) {
+    for (const AttemptRecord& attempt : service.second.history) {
+      for (auto& entry : state.request_cache) {
+        if (entry.second.attempt == attempt.id && !attempt.id.is_nil()) {
+          entry.second.service = service.first;
+          entry.second.epoch = attempt.epoch;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 }  // namespace detail
@@ -1603,6 +1691,10 @@ struct RuntimeChange {
   FenceRecord fence{};
   bool has_fence{false};
   std::vector<std::pair<TargetName, FenceWitness>> witnesses{};
+  /// The decision under its request key, so that a duplicate delivery after a
+  /// crash gets the recorded answer instead of a second execution.
+  RequestKey key{};
+  RequestCacheEntry decision{};
 };
 
 void encode_runtime_change(CanonicalWriter& writer, const RuntimeChange& change) {
@@ -1620,6 +1712,13 @@ void encode_runtime_change(CanonicalWriter& writer, const RuntimeChange& change)
     encode_gen(writer, entry.second.token);
     encode(writer, entry.second.incarnation);
     encode_gen(writer, entry.second.topology_generation);
+  }
+  if (!change.key.is_nil()) {
+    encode_request_key(writer, change.key);
+    encode_request_entry(writer, change.decision);
+    encode_name(writer, change.decision.service);
+    encode_digest(writer, change.decision.fingerprint);
+    encode_gen(writer, change.decision.epoch);
   }
 }
 
@@ -1646,7 +1745,12 @@ bool decode_runtime_change(CanonicalReader& reader, RuntimeChange& change, const
     }
     change.witnesses.emplace_back(name, witness);
   }
-  return true;
+  // Records of the first release end here.
+  return reader.at_end() ||
+         (decode_request_key(reader, change.key) && decode_request_entry(reader, change.decision) &&
+          decode_name(reader, change.decision.service) &&
+          decode_digest(reader, change.decision.fingerprint) &&
+          decode_gen(reader, change.decision.epoch) && reader.at_end());
 }
 
 [[nodiscard]] Record make_record(RecordKind kind, CanonicalWriter& writer) {
@@ -1673,6 +1777,9 @@ struct Fabric::Impl {
   RestartSummary restart{};
   std::optional<Store> store{};
   bool opened{false};
+  /// The keyed request that is decided right now, under the state lock.
+  RequestKey asked_key{};
+  RequestCacheEntry asked{};
 
   // ---- generation counters -------------------------------------------------
 
@@ -1831,7 +1938,11 @@ struct Fabric::Impl {
     if (!store.has_value()) {
       return Reason::Ok;
     }
-    const Reason code = store->commit_transaction(records);
+    Reason code = store->commit_transaction(records);
+    if (code == Reason::JournalCapacityExceeded && maybe_compact() == Reason::Ok) {
+      // The change is not applied yet, so the snapshot holds what is durable.
+      code = store->commit_transaction(records);
+    }
     if (code != Reason::Ok) {
       return code;
     }
@@ -1861,11 +1972,26 @@ struct Fabric::Impl {
       return Reason::Oversized;
     }
     const std::vector<u8>& buffer = writer.buffer();
+    // The snapshot replaces the journal, so it has to be one that open() accepts.
+    CanonicalReader reader(buffer.data(), buffer.size());
+    State readable;
+    if (!decode_state(reader, readable, config) || !reader.at_end()) {
+      return Reason::SnapshotCorrupt;
+    }
     const Reason code = store->compact(buffer.data(), buffer.size());
     if (code == Reason::Ok) {
       state.stats.journal_compactions = saturating_inc(state.stats.journal_compactions);
     }
     return code;
+  }
+
+  /// Compacts after a change that is durable and applied already. A compaction
+  /// that fails does not take the change back; the next commit tries it again.
+  void rotate(Explanation& explanation, const std::string& subject) {
+    const Reason code = rotate_if_due();
+    if (code != Reason::Ok) {
+      note(explanation, code, subject, "compaction failed; the next commit tries it again");
+    }
   }
 
   // ---- explanation plumbing ------------------------------------------------
@@ -1884,13 +2010,15 @@ struct Fabric::Impl {
         ExplanationStep{code, std::move(subject), std::move(detail), value});
     // A decision keyed by a request key is remembered even when it is refused,
     // so a duplicate delivery returns the same answer instead of being
-    // re-evaluated against state that has since moved on. Transport-level
-    // conditions are excluded because they describe the delivery, not the
-    // decision, and a retry of those is legitimate.
-    if (!explanation.request.is_nil() && code != Reason::ProtocolViolation &&
-        code != Reason::QueueCapacityExceeded && code != Reason::RequestUnknown) {
+    // re-evaluated against state that has since moved on. Conditions of the
+    // delivery, of the store and of the runtime are excluded because they are
+    // not the decision, and a retry of those is legitimate.
+    const bool undecided = code == Reason::ProtocolViolation ||
+                           code == Reason::QueueCapacityExceeded ||
+                           code == Reason::RequestUnknown || code == Reason::RequestKeyConflict ||
+                           code == Reason::ShuttingDown || reason_family(code) == "persistence";
+    if (!asked_key.is_nil() && explanation.request == asked_key && !undecided) {
       RequestCacheEntry entry;
-      entry.kind = RequestKind::Failover;
       entry.outcome = code;
       entry.accepted = false;
       entry.recorded = state.tick;
@@ -1927,6 +2055,11 @@ struct Fabric::Impl {
     runtime.continuity = ContinuityClass::Unknown;
   }
 
+  /// The phase of a service whose current placement serves.
+  static LifecyclePhase serving_phase(const ServiceRuntime& runtime) {
+    return runtime.failover_recorded ? LifecyclePhase::FallbackActive : LifecyclePhase::Active;
+  }
+
   /// Registers a request key for cancellation tracking. A nil key means the
   /// caller opted out of idempotency and cancellation; it never blocks progress.
   [[nodiscard]] Reason begin_request(RequestKey key) {
@@ -1950,7 +2083,20 @@ struct Fabric::Impl {
     return it == state.request_cache.end() ? nullptr : &it->second;
   }
 
+  /// Completes an entry with the request that is being decided.
+  [[nodiscard]] RequestCacheEntry stamped(RequestCacheEntry entry) const {
+    entry.kind = asked.kind;
+    entry.service = asked.service;
+    entry.fingerprint = asked.fingerprint;
+    entry.epoch = state.epoch;
+    return entry;
+  }
+
   void remember(const RequestKey& key, const RequestCacheEntry& entry) {
+    remember_entry(key, stamped(entry));
+  }
+
+  void remember_entry(const RequestKey& key, const RequestCacheEntry& entry) {
     if (key.is_nil()) {
       return;
     }
@@ -1993,7 +2139,10 @@ struct Fabric::Impl {
       rebuilt.lease_term = entry.lease_term;
       rebuilt.from = entry.from;
       rebuilt.to = entry.to;
-      rebuilt.epoch = explanation.epoch;
+      // The epoch it was issued under. After a restart that is an earlier one,
+      // and replaying the answer does not make it current authority.
+      rebuilt.epoch = entry.epoch;
+      rebuilt.reissue_after_restart = entry.kind == RequestKind::Resume;
       rebuilt.policy_generation = entry.policy_generation;
       rebuilt.topology_generation = entry.topology_generation;
       rebuilt.issued = entry.recorded;
@@ -2039,7 +2188,8 @@ struct Fabric::Impl {
   Reason do_ingest_failure(FailureEvidence evidence, Explanation& explanation);
   Reason do_ingest_dependency(const DependencyObservation& observation, Explanation& explanation);
 
-  [[nodiscard]] RecoveryDecision do_request_failover(const FailoverRequest& request, bool resume);
+  [[nodiscard]] RecoveryDecision do_request_failover(const FailoverRequest& request, bool resume,
+                                                     std::vector<ExplanationStep> preface = {});
   [[nodiscard]] RecoveryDecision do_resolve_ambiguity(const AmbiguityResolution& resolution);
   [[nodiscard]] RecoveryDecision do_request_failback(const FailbackRequest& request);
   [[nodiscard]] RecoveryDecision do_acknowledge_intent(const IntentAck& ack);
@@ -2048,14 +2198,25 @@ struct Fabric::Impl {
   // ---- recovery support ----------------------------------------------------
 
   [[nodiscard]] Reason open();
+  [[nodiscard]] Reason open_locked();
   [[nodiscard]] Reason close();
   [[nodiscard]] FenceVerdict verify_fence(const FenceCheck& check) const;
   [[nodiscard]] Reason recover_from_store(std::vector<Record>& records);
-  void apply_restart_recovery();
+  [[nodiscard]] bool apply_restart_recovery();
   [[nodiscard]] FabricView build_view() const;
   [[nodiscard]] Explanation begin_explanation(const ServiceName& service,
                                               const RequestKey& key) const;
-  void finish_ingest_explanation(Explanation& explanation, Explanation* out);
+  void finish_ingest_explanation(Reason code, Explanation& explanation, Explanation* out);
+  void note_evidence_id(const EvidenceId& id);
+  void apply_failure(const FailureEvidence& evidence);
+  void apply_withdrawal(ServiceRuntime& runtime);
+  /// Runs one keyed request: the key is in flight before the state lock is
+  /// taken, a decided key gets its recorded answer, and another request under
+  /// the same key is refused.
+  template <class Body>
+  [[nodiscard]] RecoveryDecision keyed(RequestKind kind, const RequestKey& key,
+                                       const ServiceName& service, const Digest& fingerprint,
+                                       Body&& body);
   [[nodiscard]] bool valid_policy(const PolicyDescriptor& policy) const;
   [[nodiscard]] Reason validate_descriptor(const ServiceDescriptor& descriptor) const;
   void evict_failures_if_needed();
@@ -2079,6 +2240,8 @@ struct Fabric::Impl {
     Failover = 1,
     /// Re-issue of a restart-downgraded attempt at the same fence.
     Resume = 2,
+    /// Return to the target the service was on before its failover.
+    Failback = 3,
   };
 
   struct CommitResult {
@@ -2093,6 +2256,51 @@ struct Fabric::Impl {
                                              Explanation& explanation);
   [[nodiscard]] RecoveryDecision do_establish_placement(const PlacementRequest& request);
 };
+
+template <class Body>
+RecoveryDecision Fabric::Impl::keyed(RequestKind kind, const RequestKey& key,
+                                     const ServiceName& service, const Digest& fingerprint,
+                                     Body&& body) {
+  // The key is in flight before the state lock is taken. A cancellation that had
+  // to wait for the running request would always come too late.
+  Reason registered = begin_request(key);
+  std::lock_guard<std::mutex> guard(mutex);
+  if (const RequestCacheEntry* entry = opened ? cached(key) : nullptr; entry != nullptr) {
+    if (registered == Reason::Ok) {
+      cancels.release_uncommitted(key);
+    }
+    Explanation local = begin_explanation(service, key);
+    const bool same = entry->fingerprint.is_zero()
+                          ? !entry->accepted || (entry->kind == kind && entry->service == service)
+                          : entry->kind == kind && entry->fingerprint == fingerprint;
+    if (!same) {
+      return refusal(std::move(local), Reason::RequestKeyConflict, service.str(),
+                     "the request key was used for a different request", key.value());
+    }
+    FailoverRequest replay;
+    replay.key = key;
+    replay.service = service;
+    return replay_cached(*entry, std::move(local), replay);
+  }
+  if (registered != Reason::Ok) {
+    // The request that held the key may have ended without a decision.
+    registered = begin_request(key);
+  }
+  if (registered != Reason::Ok) {
+    Explanation local = begin_explanation(service, key);
+    return refusal(std::move(local), registered, service.str(),
+                   registered == Reason::QueueCapacityExceeded ? "cancellation registry is full"
+                                                               : "request key is already in flight");
+  }
+  asked_key = key;
+  asked.kind = kind;
+  asked.service = service;
+  asked.fingerprint = fingerprint;
+  RecoveryDecision decision = body();
+  asked_key = RequestKey{};
+  cancels.release_uncommitted(key);
+  return decision;
+}
 
 void Fabric::Impl::append_attempt(ServiceRuntime& runtime, const AttemptRecord& record) {
   runtime.history.push_back(record);
@@ -2146,10 +2354,10 @@ Explanation Fabric::Impl::begin_explanation(const ServiceName& service,
   return explanation;
 }
 
-void Fabric::Impl::finish_ingest_explanation(Explanation& explanation, Explanation* out) {
-  if (explanation.outcome == Reason::Ok) {
-    explanation.accepted = true;
-  }
+void Fabric::Impl::finish_ingest_explanation(Reason code, Explanation& explanation,
+                                             Explanation* out) {
+  explanation.outcome = code;
+  explanation.accepted = reason_is_accept(code);
   record_explanation(explanation);
   if (out != nullptr) {
     *out = explanation;
@@ -2171,8 +2379,72 @@ void Fabric::Impl::evict_failures_if_needed() {
   }
 }
 
+/// Keeps the next identifier above every retained one, whoever chose it.
+void Fabric::Impl::note_evidence_id(const EvidenceId& id) {
+  if (id.value() == state.next_evidence_id) {
+    ++state.next_evidence_id;
+  }
+  while (state.next_evidence_id != (std::numeric_limits<u64>::max)() &&
+         state.failures.find(make_evidence_id(state.next_evidence_id)) != state.failures.end()) {
+    ++state.next_evidence_id;
+  }
+}
+
+/// Records accepted failure evidence. Ingestion and replay share it, so that an
+/// unresolved ambiguity, the bound and the watermark survive a restart.
+void Fabric::Impl::apply_failure(const FailureEvidence& evidence) {
+  if (state.failures.find(evidence.id) == state.failures.end()) {
+    evict_failures_if_needed();
+    state.failure_order.push_back(evidence.id);
+    state.latest_failure[evidence.service] = evidence.id;
+  }
+  state.failures[evidence.id] = evidence;
+  note_evidence_id(evidence.id);
+  SourceWatermark& mark = state.watermarks[evidence.provenance.source];
+  if (evidence.provenance.sequence > mark.sequence) {
+    mark.sequence = evidence.provenance.sequence;
+    mark.digest = evidence.content_digest;
+    mark.tick = evidence.provenance.tick;
+  }
+  ServiceRuntime* runtime = service_of(evidence.service);
+  if (runtime == nullptr || runtime->lifecycle == LifecyclePhase::Withdrawn) {
+    return;
+  }
+  if (evidence.ambiguity != AmbiguityState::Unambiguous) {
+    runtime->ambiguity_pending = true;
+    runtime->pending_ambiguity = evidence.id;
+    runtime->recovery = RecoveryPhase::AmbiguityPending;
+    runtime->lifecycle = LifecyclePhase::RecoveryPending;
+    invalidate_verification(*runtime);
+    runtime->last_change = state.tick;
+    runtime->last_reason = Reason::AmbiguityUnresolved;
+  } else if (runtime->pending_ambiguity == evidence.id) {
+    runtime->ambiguity_pending = false;
+    runtime->pending_ambiguity = EvidenceId{};
+  }
+}
+
+/// Withdrawal is final: nothing of the service is in progress any more.
+void Fabric::Impl::apply_withdrawal(ServiceRuntime& runtime) {
+  invalidate_verification(runtime);
+  runtime.lifecycle = LifecyclePhase::Withdrawn;
+  runtime.recovery = RecoveryPhase::None;
+  runtime.continuity = ContinuityClass::None;
+  runtime.ambiguity_pending = false;
+  runtime.pending_ambiguity = EvidenceId{};
+  runtime.last_change = state.tick;
+  runtime.last_reason = Reason::TransitionRefused;
+}
+
 bool Fabric::Impl::apply_record(const Record& record) {
   CanonicalReader reader(record.payload.data(), record.payload.size());
+  // Every operation committed one record at the next tick.
+  if (record.kind != RecordKind::EpochAdvanced) {
+    LogicalTick stamp;
+    if (!next_tick(stamp)) {
+      return false;
+    }
+  }
   switch (record.kind) {
     case RecordKind::ServiceRegistered: {
       ServiceDescriptor descriptor;
@@ -2182,6 +2454,7 @@ bool Fabric::Impl::apply_record(const Record& record) {
       ServiceRuntime runtime;
       runtime.descriptor = descriptor;
       runtime.lifecycle = LifecyclePhase::Registered;
+      runtime.last_change = state.tick;
       state.services[descriptor.name] = std::move(runtime);
       return true;
     }
@@ -2226,14 +2499,7 @@ bool Fabric::Impl::apply_record(const Record& record) {
       if (!decode(reader, evidence)) {
         return false;
       }
-      state.failures[evidence.id] = evidence;
-      state.failure_order.push_back(evidence.id);
-      state.latest_failure[evidence.service] = evidence.id;
-      SourceWatermark watermark;
-      watermark.sequence = evidence.provenance.sequence;
-      watermark.digest = evidence.content_digest;
-      watermark.tick = evidence.provenance.tick;
-      state.watermarks[evidence.provenance.source] = watermark;
+      apply_failure(evidence);
       return true;
     }
     case RecordKind::DependencyIngested: {
@@ -2266,6 +2532,20 @@ bool Fabric::Impl::apply_record(const Record& record) {
       if (change.has_fence) {
         state.fences[change.service] = change.fence;
       }
+      // Identifiers go on where they stopped. One that is given out twice names
+      // two attempts, and an acknowledgement would reach the wrong service.
+      for (const AttemptRecord& attempt : change.runtime.history) {
+        if (attempt.id.value() >= state.next_attempt_id) {
+          state.next_attempt_id = attempt.id.value() + 1U;
+        }
+      }
+      if (change.runtime.lease.has_value() &&
+          change.runtime.lease->id.value() >= state.next_lease_id) {
+        // Every commit takes one lease and one plan identifier.
+        state.next_lease_id = change.runtime.lease->id.value() + 1U;
+        state.next_plan_id = state.next_lease_id;
+      }
+      remember_entry(change.key, change.decision);
       for (const auto& entry : change.witnesses) {
         FenceWitness witness;
         witness.token = entry.second.token;
@@ -2291,7 +2571,7 @@ bool Fabric::Impl::apply_record(const Record& record) {
       }
       const auto it = state.services.find(service);
       if (it != state.services.end()) {
-        it->second.lifecycle = LifecyclePhase::Withdrawn;
+        apply_withdrawal(it->second);
       }
       return true;
     }
@@ -2388,10 +2668,7 @@ Reason Fabric::Impl::do_enroll_source(SourceName source, SourceRole role, Explan
   state.tick = stamp;
   state.sources[source] = role;
   state.stats.sources_enrolled = saturating_inc(state.stats.sources_enrolled);
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, source.str(), "compaction failed");
-  }
+  rotate(explanation, source.str());
   return note(explanation, Reason::AcceptSourceEnrolled, source.str(), "source enrolled");
 }
 
@@ -2412,7 +2689,12 @@ Reason Fabric::Impl::do_register_service(const ServiceDescriptor& descriptor, So
   }
   const auto existing = state.services.find(descriptor.name);
   if (existing != state.services.end()) {
-    if (existing->second.descriptor == descriptor) {
+    // The state generation has advanced with every verified transfer since.
+    ServiceDescriptor recorded = existing->second.descriptor;
+    if (descriptor.last_known_state_generation < recorded.last_known_state_generation) {
+      recorded.last_known_state_generation = descriptor.last_known_state_generation;
+    }
+    if (recorded == descriptor) {
       return note(explanation, Reason::AcceptDuplicateIdempotent, descriptor.name.str(),
                   "service already registered with an identical descriptor");
     }
@@ -2448,10 +2730,7 @@ Reason Fabric::Impl::do_register_service(const ServiceDescriptor& descriptor, So
   runtime.last_reason = Reason::Ok;
   state.services.emplace(descriptor.name, std::move(runtime));
   state.stats.services_registered = saturating_inc(state.stats.services_registered);
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, descriptor.name.str(), "compaction failed");
-  }
+  rotate(explanation, descriptor.name.str());
   return note(explanation, Reason::AcceptServiceRegistered, descriptor.name.str(),
               "service registered");
 }
@@ -2477,7 +2756,8 @@ Reason Fabric::Impl::do_register_target(const TargetRecord& target, SourceName r
   }
   const auto existing = state.targets.find(target.name);
   if (existing != state.targets.end()) {
-    if (target.incarnation < existing->second.incarnation) {
+    if (target.incarnation.host < existing->second.incarnation.host ||
+        target.incarnation.device < existing->second.incarnation.device) {
       return note(explanation, Reason::IncarnationRegression, target.name.str(),
                   "incarnation may not move backwards", existing->second.incarnation.host.value());
     }
@@ -2514,10 +2794,7 @@ Reason Fabric::Impl::do_register_target(const TargetRecord& target, SourceName r
   state.tick = stamp;
   state.targets[target.name] = stamped;
   state.stats.targets_registered = saturating_inc(state.stats.targets_registered);
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, target.name.str(), "compaction failed");
-  }
+  rotate(explanation, target.name.str());
   return note(explanation, Reason::AcceptTargetRegistered, target.name.str(),
               adopted ? "target re-adopted at a newer incarnation" : "target registered");
 }
@@ -2555,10 +2832,7 @@ Reason Fabric::Impl::do_set_topology_generation(TopologyGeneration generation, S
   }
   state.tick = stamp;
   state.topology_generation = generation;
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, reporter.str(), "compaction failed");
-  }
+  rotate(explanation, reporter.str());
   return note(explanation, Reason::AcceptTopologyGenerationAdvanced, reporter.str(),
               "topology generation advanced; capability evidence must be re-confirmed",
               generation.value());
@@ -2600,10 +2874,7 @@ Reason Fabric::Impl::do_set_policy(const PolicyDescriptor& policy, Explanation& 
   state.tick = stamp;
   state.policy = policy;
   state.policy_generation = policy.generation;
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, policy.scope.str(), "compaction failed");
-  }
+  rotate(explanation, policy.scope.str());
   return note(explanation, Reason::AcceptPolicyGenerationAdvanced, policy.scope.str(),
               "policy generation advanced", policy.generation.value());
 }
@@ -2640,17 +2911,9 @@ Reason Fabric::Impl::do_withdraw_service(ServiceName service, SourceName request
     return note(explanation, code, service.str(), "durable commit failed");
   }
   state.tick = stamp;
-  runtime = service_of(service);
-  runtime->lifecycle = LifecyclePhase::Withdrawn;
-  runtime->recovery = RecoveryPhase::None;
-  runtime->continuity = ContinuityClass::None;
-  runtime->last_change = stamp;
-  runtime->last_reason = Reason::TransitionRefused;
+  apply_withdrawal(*runtime);
   state.stats.withdrawn_services = saturating_inc(state.stats.withdrawn_services);
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, service.str(), "compaction failed");
-  }
+  rotate(explanation, service.str());
   return note(explanation, Reason::AcceptServiceWithdrawn, service.str(), "service withdrawn");
 }
 
@@ -2683,10 +2946,7 @@ Reason Fabric::Impl::do_retire_target(TargetName target, SourceName requester,
   state.tick = stamp;
   state.targets.erase(target);
   state.capabilities.erase(target);
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, target.str(), "compaction failed");
-  }
+  rotate(explanation, target.str());
   return note(explanation, Reason::AcceptTargetRetired, target.str(),
               "target removed from the governed topology; any placement on it is unchanged");
 }
@@ -2733,11 +2993,15 @@ Reason Fabric::Impl::do_ingest_capability(const CapabilityEvidence& evidence,
     }
     if (evidence.generation == existing->evidence.generation &&
         evidence.capabilities == existing->evidence.capabilities &&
-        evidence.incarnation == existing->evidence.incarnation) {
+        !existing->requires_reconfirmation &&
+        evidence.topology_generation == existing->evidence.topology_generation) {
       return note(explanation, Reason::AcceptDuplicateIdempotent, evidence.target.str(),
                   "capability generation already recorded");
     }
-    if (evidence.generation == existing->evidence.generation) {
+    // The same content again after a restart or for a newer topology is the
+    // confirmation that was asked for.
+    if (evidence.generation == existing->evidence.generation &&
+        evidence.capabilities != existing->evidence.capabilities) {
       state.stats.evidence_rejected_conflict = saturating_inc(state.stats.evidence_rejected_conflict);
       return note(explanation, Reason::EvidenceConflicting, evidence.target.str(),
                   "capability generation reused with different content");
@@ -2770,10 +3034,7 @@ Reason Fabric::Impl::do_ingest_capability(const CapabilityEvidence& evidence,
   slot.requires_reconfirmation = false;
   state.capabilities[evidence.target] = slot;
   state.stats.capabilities_ingested = saturating_inc(state.stats.capabilities_ingested);
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, evidence.target.str(), "compaction failed");
-  }
+  rotate(explanation, evidence.target.str());
   return note(explanation, Reason::AcceptCapabilityRecorded, evidence.target.str(),
               "capability evidence accepted", record.generation.value());
 }
@@ -2792,6 +3053,10 @@ Reason Fabric::Impl::do_ingest_failure(FailureEvidence evidence, Explanation& ex
   if (runtime == nullptr) {
     return note(explanation, Reason::UnknownService, evidence.service.str(),
                 "service is not registered");
+  }
+  if (runtime->lifecycle == LifecyclePhase::Withdrawn) {
+    return note(explanation, Reason::ServiceStateIncompatible, evidence.service.str(),
+                "service is withdrawn");
   }
   if (target_of(evidence.target.target) == nullptr) {
     return note(explanation, Reason::UnknownTarget, evidence.target.target.str(),
@@ -2869,6 +3134,10 @@ Reason Fabric::Impl::do_ingest_failure(FailureEvidence evidence, Explanation& ex
   }
   evidence.content_digest = fingerprint;
 
+  if (evidence.id.value() == (std::numeric_limits<u64>::max)()) {
+    return note(explanation, Reason::ImpossibleValue, evidence.service.str(),
+                "the last evidence identifier is never used");
+  }
   if (!evidence.id.is_nil()) {
     const FailureEvidence* retained = failure_of(evidence.id);
     if (retained != nullptr) {
@@ -2889,7 +3158,7 @@ Reason Fabric::Impl::do_ingest_failure(FailureEvidence evidence, Explanation& ex
                 "logical tick exhausted");
   }
   EvidenceId assigned = evidence.id;
-  u64 next_evidence = state.next_evidence_id;
+  const u64 next_evidence = state.next_evidence_id;
   if (assigned.is_nil()) {
     if (next_evidence == 0 || next_evidence == (std::numeric_limits<u64>::max)()) {
       return note(explanation, Reason::GenerationExhausted, evidence.service.str(),
@@ -2909,34 +3178,12 @@ Reason Fabric::Impl::do_ingest_failure(FailureEvidence evidence, Explanation& ex
     return note(explanation, code, evidence.service.str(), "durable commit failed");
   }
   state.tick = stamp;
-  if (assigned == make_evidence_id(next_evidence)) {
-    state.next_evidence_id = next_evidence + 1U;
-  }
-  evict_failures_if_needed();
-  state.failures[evidence.id] = evidence;
-  state.failure_order.push_back(evidence.id);
-  state.latest_failure[evidence.service] = evidence.id;
-  SourceWatermark mark;
-  mark.sequence = evidence.provenance.sequence;
-  mark.digest = evidence.content_digest;
-  mark.tick = evidence.provenance.tick;
-  state.watermarks[evidence.provenance.source] = mark;
+  apply_failure(evidence);
   state.stats.failures_ingested = saturating_inc(state.stats.failures_ingested);
 
-  runtime = service_of(evidence.service);
   if (evidence.ambiguity != AmbiguityState::Unambiguous) {
-    runtime->ambiguity_pending = true;
-    runtime->pending_ambiguity = evidence.id;
-    runtime->recovery = RecoveryPhase::AmbiguityPending;
-    runtime->lifecycle = LifecyclePhase::RecoveryPending;
-    invalidate_verification(*runtime);
-    runtime->last_change = stamp;
-    runtime->last_reason = Reason::AmbiguityUnresolved;
     state.stats.ambiguity_pending = saturating_inc(state.stats.ambiguity_pending);
-    const Reason compact = rotate_if_due();
-    if (compact != Reason::Ok) {
-      return note(explanation, compact, evidence.service.str(), "compaction failed");
-    }
+    rotate(explanation, evidence.service.str());
     // Ingestion is accepted because the observation was recorded; the ambiguity
     // is what blocks a recovery decision later.
     note(explanation, Reason::AmbiguityRequiresOperator, evidence.service.str(),
@@ -2945,10 +3192,7 @@ Reason Fabric::Impl::do_ingest_failure(FailureEvidence evidence, Explanation& ex
     return note(explanation, Reason::AcceptFailureRecorded, evidence.service.str(),
                 "ambiguous failure evidence accepted", evidence.id.value());
   }
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, evidence.service.str(), "compaction failed");
-  }
+  rotate(explanation, evidence.service.str());
   return note(explanation, Reason::AcceptFailureRecorded, evidence.service.str(),
               "failure evidence accepted", evidence.id.value());
 }
@@ -3021,6 +3265,15 @@ Reason Fabric::Impl::do_ingest_dependency(const DependencyObservation& observati
     return note(explanation, Reason::Malformed, observation.service.str(),
                 "observation content digest does not match the asserted content");
   }
+  // The bound is the one a store is read back with, so nothing is kept above it.
+  const auto known = state.dependencies.find(observation.service);
+  if (known != state.dependencies.end() &&
+      known->second.size() >= config.max_dependencies_per_service &&
+      known->second.find(observation.dependency) == known->second.end()) {
+    state.stats.evidence_rejected_capacity = saturating_inc(state.stats.evidence_rejected_capacity);
+    return note(explanation, Reason::DependencyCapacityExceeded, observation.service.str(),
+                "observations of this many dependencies are kept already");
+  }
   DependencyObservation record = observation;
   record.content_digest = fingerprint;
   LogicalTick stamp;
@@ -3039,13 +3292,6 @@ Reason Fabric::Impl::do_ingest_dependency(const DependencyObservation& observati
   }
   state.tick = stamp;
   auto& bucket = state.dependencies[observation.service];
-  if (bucket.size() >= config.max_dependencies_per_service) {
-    const auto victim = bucket.find(observation.dependency);
-    if (victim == bucket.end()) {
-      state.stats.dependency_depth_truncated =
-          saturating_inc(state.stats.dependency_depth_truncated);
-    }
-  }
   DependencySlot slot;
   slot.observation = record;
   slot.requires_reconfirmation = false;
@@ -3056,10 +3302,7 @@ Reason Fabric::Impl::do_ingest_dependency(const DependencyObservation& observati
   mark.tick = record.provenance.tick;
   state.watermarks[record.provenance.source] = mark;
   state.stats.dependencies_ingested = saturating_inc(state.stats.dependencies_ingested);
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return note(explanation, compact, observation.service.str(), "compaction failed");
-  }
+  rotate(explanation, observation.service.str());
   return note(explanation, Reason::AcceptDependencyRecorded, observation.service.str(),
               "dependency observation accepted");
 }
@@ -3076,6 +3319,28 @@ Reason Fabric::Impl::qualify_dependencies(const ServiceRuntime& runtime,
     u32 depth{0};
   };
   Reason blocking = Reason::Ok;
+  // True when a service depends on another one, directly or not. A dependency
+  // that two services share is no cycle; one that leads back to its owner is.
+  const auto depends_on = [this](const ServiceName& service, const ServiceName& other) {
+    std::set<ServiceName> seen{service};
+    std::vector<ServiceName> open{service};
+    while (!open.empty()) {
+      const ServiceRuntime* current = service_of(open.back());
+      open.pop_back();
+      if (current == nullptr) {
+        continue;
+      }
+      for (const DependencySpec& spec : current->descriptor.dependencies) {
+        if (spec.service == other) {
+          return true;
+        }
+        if (seen.insert(spec.service).second) {
+          open.push_back(spec.service);
+        }
+      }
+    }
+    return false;
+  };
   std::set<std::string_view> visited;
   visited.insert(runtime.descriptor.name.view());
   std::vector<Node> queue;
@@ -3098,11 +3363,19 @@ Reason Fabric::Impl::qualify_dependencies(const ServiceRuntime& runtime,
                static_cast<u64>(node.depth));
           ++emitted;
         }
+        // What was not looked at is unknown, and an unknown hard dependency blocks.
+        const bool hard = std::any_of(
+            node.descriptor->dependencies.begin(), node.descriptor->dependencies.end(),
+            [](const DependencySpec& spec) { return spec.kind == DependencyKind::Hard; });
+        if (hard && blocking == Reason::Ok) {
+          blocking = Reason::DependencyDepthExceeded;
+        }
       }
       continue;
     }
     for (const DependencySpec& spec : node.descriptor->dependencies) {
-      if (!visited.insert(spec.service.view()).second) {
+      const bool first_visit = visited.insert(spec.service.view()).second;
+      if (!first_visit && depends_on(spec.service, node.owner)) {
         if (emitted < 8) {
           note(explanation, Reason::DependencyCycle, spec.service.str(),
                "dependency already visited; traversal stopped on the cycle edge");
@@ -3114,7 +3387,7 @@ Reason Fabric::Impl::qualify_dependencies(const ServiceRuntime& runtime,
         continue;
       }
       const ServiceRuntime* dependency_runtime = service_of(spec.service);
-      if (dependency_runtime != nullptr) {
+      if (dependency_runtime != nullptr && first_visit) {
         queue.push_back(Node{spec.service, &dependency_runtime->descriptor, node.depth + 1U});
       }
       const DependencyObservation* observation = nullptr;
@@ -3203,8 +3476,36 @@ Reason Fabric::Impl::evaluate_candidate(const ServiceRuntime& runtime, const Tar
     reject = Reason::FallbackIncompatible;
     return reject;
   }
+  // Where a dependency has to be, seen from the candidate. A place nobody knows
+  // meets no requirement.
+  for (const DependencySpec& spec : runtime.descriptor.dependencies) {
+    if (spec.kind != DependencyKind::Hard || spec.requirement == DependencyRequirement::AnyTarget) {
+      continue;
+    }
+    TargetName place;
+    if (const ServiceRuntime* dependency = service_of(spec.service);
+        dependency != nullptr && dependency->active.has_value()) {
+      place = dependency->active->target;
+    } else if (const auto bucket = state.dependencies.find(runtime.descriptor.name);
+               bucket != state.dependencies.end()) {
+      if (const auto seen = bucket->second.find(spec.service); seen != bucket->second.end()) {
+        place = seen->second.observation.observed_target.target;
+      }
+    }
+    const TargetRecord* where = place.empty() ? nullptr : target_of(place);
+    const bool met = spec.requirement == DependencyRequirement::DistinctTarget
+                         ? !place.empty() && place != record.name
+                         : where != nullptr && where->scope == record.scope;
+    if (!met) {
+      reject = Reason::FallbackDependencyUnmet;
+      return reject;
+    }
+  }
+  // Evidence about an earlier incarnation says nothing about the one that was
+  // adopted since.
   const FailureEvidence* failure = latest_failure_of(runtime.descriptor.name);
-  if (failure != nullptr && failure->target.target == record.name) {
+  if (failure != nullptr && failure->target.target == record.name &&
+      record.incarnation <= failure->target.incarnation) {
     reject = Reason::FallbackUnhealthy;
     return reject;
   }
@@ -3323,8 +3624,7 @@ Reason Fabric::Impl::build_plan(RecoveryPlan& plan, const ServiceRuntime& runtim
   steps.push_back(PlanStep{PlanStepKind::TransferLease, to.name.str(), true});
   steps.push_back(PlanStep{PlanStepKind::EmitIntent, to.name.str(), true});
   steps.push_back(PlanStep{PlanStepKind::AwaitActivationEffect, to.name.str(), true});
-  if (runtime.descriptor.statefulness == Statefulness::Stateful &&
-      runtime.descriptor.preconditions.contains(Precondition::StateTransfer)) {
+  if (runtime.descriptor.preconditions.contains(Precondition::StateTransfer)) {
     steps.push_back(PlanStep{PlanStepKind::AwaitStateTransfer, to.name.str(), true});
   }
   steps.push_back(PlanStep{PlanStepKind::AwaitServiceHealth, to.name.str(), true});
@@ -3370,7 +3670,6 @@ Fabric::Impl::CommitResult Fabric::Impl::commit_recovery(const FailoverRequest& 
       return result;
     }
     if (guard->cancelled()) {
-      state.stats.requests_cancelled = saturating_inc(state.stats.requests_cancelled);
       result.code = Reason::Cancelled;
       return result;
     }
@@ -3474,6 +3773,12 @@ Fabric::Impl::CommitResult Fabric::Impl::commit_recovery(const FailoverRequest& 
     }
   }
   if (!replaced) {
+    for (AttemptRecord& earlier : next.history) {
+      if (earlier.id == runtime.current_attempt && earlier.outcome != AttemptOutcome::Verified &&
+          earlier.outcome != AttemptOutcome::Refused) {
+        earlier.outcome = AttemptOutcome::Superseded;
+      }
+    }
     next.history.push_back(attempt_record);
   }
   while (next.history.size() > config.max_attempt_history) {
@@ -3496,18 +3801,24 @@ Fabric::Impl::CommitResult Fabric::Impl::commit_recovery(const FailoverRequest& 
   next.recovery = RecoveryPhase::Authorized;
   next.lifecycle = LifecyclePhase::RecoveryAuthorized;
   invalidate_verification(next);
-  next.failover_recorded = true;
+  next.failover_recorded = resume_mode ? runtime.failover_recorded : true;
   next.ambiguity_pending = false;
   next.pending_ambiguity = EvidenceId{};
   next.last_reason = trigger_code;
   next.last_change = stamp;
-  if (!runtime.pre_failover_target.has_value() && from.valid()) {
+  if (mode == CommitMode::Failover && !runtime.pre_failover_target.has_value() && from.valid()) {
     next.pre_failover_target = from;
     const CapabilitySlot* slot = capability_of(from.target);
     next.pre_failover_capability =
         slot != nullptr ? slot->evidence.generation : CapabilityGeneration{};
     next.pre_failover_topology = state.topology_generation;
     next.pre_failover_policy = state.policy_generation;
+  }
+  if (mode == CommitMode::Failback) {
+    // The service is back where it was. The next failback needs a new failover,
+    // also after a restart.
+    next.failover_recorded = false;
+    next.pre_failover_target.reset();
   }
   if (mode == CommitMode::InitialPlacement) {
     // An initial placement is not a recovery: the placement becomes active
@@ -3535,9 +3846,35 @@ Fabric::Impl::CommitResult Fabric::Impl::commit_recovery(const FailoverRequest& 
     witness_updates.emplace_back(from.target, witness);
   }
 
+  RequestCacheEntry cache;
+  cache.outcome = Reason::AcceptIntentEmitted;
+  cache.accepted = true;
+  cache.attempt = attempt;
+  cache.generation = *next_generation;
+  cache.fence = *next_fence;
+  cache.lease_term = *next_term;
+  cache.policy_generation = state.policy_generation;
+  cache.topology_generation = state.topology_generation;
+  cache.from = from;
+  cache.to = to_ref;
+  cache.has_intent = true;
+  cache.plan_step_mask = 0;
+  for (const PlanStep& step : plan.steps) {
+    cache.plan_step_mask |= (1U << static_cast<u32>(step.kind));
+  }
+  cache.recorded = stamp;
+  {
+    const std::string rendered = plan.to_json().dump();
+    DigestBuilder builder;
+    builder.update(reinterpret_cast<const u8*>(rendered.data()), rendered.size());
+    cache.response_digest = builder.value();
+  }
+
   RuntimeChange change;
   change.service = request.service;
   change.runtime = next;
+  change.key = request.key;
+  change.decision = stamped(cache);
   change.fence = fence_record;
   change.has_fence = true;
   change.witnesses = witness_updates;
@@ -3550,7 +3887,9 @@ Fabric::Impl::CommitResult Fabric::Impl::commit_recovery(const FailoverRequest& 
   }
   std::vector<Record> records;
   records.push_back(make_record(
-      mode == CommitMode::Resume ? RecordKind::RecoveryResumed : RecordKind::AttemptCommitted,
+      mode == CommitMode::Resume     ? RecordKind::RecoveryResumed
+      : mode == CommitMode::Failback ? RecordKind::FailbackCommitted
+                                     : RecordKind::AttemptCommitted,
       writer));
   const Reason persist_code = persist(records);
   if (persist_code != Reason::Ok) {
@@ -3593,33 +3932,6 @@ Fabric::Impl::CommitResult Fabric::Impl::commit_recovery(const FailoverRequest& 
     state.stats.intents_dropped = saturating_inc(state.stats.intents_dropped);
   }
 
-  RequestCacheEntry cache;
-  cache.kind = mode == CommitMode::Resume
-                   ? RequestKind::Resume
-                   : (mode == CommitMode::InitialPlacement ? RequestKind::Placement
-                                                           : RequestKind::Failover);
-  cache.outcome = Reason::AcceptIntentEmitted;
-  cache.accepted = true;
-  cache.attempt = attempt;
-  cache.generation = *next_generation;
-  cache.fence = *next_fence;
-  cache.lease_term = *next_term;
-  cache.policy_generation = state.policy_generation;
-  cache.topology_generation = state.topology_generation;
-  cache.from = from;
-  cache.to = to_ref;
-  cache.has_intent = true;
-  cache.plan_step_mask = 0;
-  for (const PlanStep& step : plan.steps) {
-    cache.plan_step_mask |= (1U << static_cast<u32>(step.kind));
-  }
-  cache.recorded = stamp;
-  {
-    const std::string rendered = plan.to_json().dump();
-    DigestBuilder builder;
-    builder.update(reinterpret_cast<const u8*>(rendered.data()), rendered.size());
-    cache.response_digest = builder.value();
-  }
   remember(request.key, cache);
   if (guard.has_value()) {
     guard->mark_committed();
@@ -3635,10 +3947,7 @@ Fabric::Impl::CommitResult Fabric::Impl::commit_recovery(const FailoverRequest& 
        next_term->value());
   note(explanation, Reason::AcceptIntentEmitted, to.name.str(), "governed failover intent emitted");
 
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    note(explanation, compact, to.name.str(), "compaction after commit failed");
-  }
+  rotate(explanation, to.name.str());
 
   result.code = Reason::Ok;
   result.intent = intent;
@@ -3654,12 +3963,6 @@ RecoveryDecision Fabric::Impl::do_establish_placement(const PlacementRequest& re
   Explanation explanation = begin_explanation(request.service, request.key);
   if (!opened) {
     return refusal_simple(std::move(explanation), Reason::ShuttingDown);
-  }
-  if (const RequestCacheEntry* entry = cached(request.key); entry != nullptr) {
-    FailoverRequest replay;
-    replay.key = request.key;
-    replay.service = request.service;
-    return replay_cached(*entry, std::move(explanation), replay);
   }
   ServiceRuntime* runtime = service_of(request.service);
   if (runtime == nullptr) {
@@ -3726,13 +4029,12 @@ RecoveryDecision Fabric::Impl::do_establish_placement(const PlacementRequest& re
   return decision;
 }
 
-RecoveryDecision Fabric::Impl::do_request_failover(const FailoverRequest& request, bool resume) {
+RecoveryDecision Fabric::Impl::do_request_failover(const FailoverRequest& request, bool resume,
+                                                   std::vector<ExplanationStep> preface) {
   Explanation explanation = begin_explanation(request.service, request.key);
+  explanation.steps = std::move(preface);
   if (!opened) {
     return refusal_simple(std::move(explanation), Reason::ShuttingDown);
-  }
-  if (const RequestCacheEntry* entry = cached(request.key); entry != nullptr) {
-    return replay_cached(*entry, std::move(explanation), request);
   }
   ServiceRuntime* runtime = service_of(request.service);
   if (runtime == nullptr) {
@@ -3749,7 +4051,10 @@ RecoveryDecision Fabric::Impl::do_request_failover(const FailoverRequest& reques
   }
 
   if (resume) {
-    if (runtime->recovery != RecoveryPhase::IntentRecorded) {
+    // A first placement that is live has recorded an intent too, but nothing of it
+    // was downgraded.
+    if (runtime->recovery != RecoveryPhase::IntentRecorded ||
+        runtime->lifecycle != LifecyclePhase::RecoveryPending) {
       return refuse(Reason::NoFailoverInProgress,
                     "no restart-downgraded attempt is waiting for authorization");
     }
@@ -3772,10 +4077,14 @@ RecoveryDecision Fabric::Impl::do_request_failover(const FailoverRequest& reques
     if (evaluate_candidate(*runtime, *to, reject) != Reason::Ok) {
       return refuse(reject, "the planned fallback target is no longer eligible");
     }
+    const Reason resume_dependency = qualify_dependencies(*runtime, explanation);
+    if (resume_dependency != Reason::Ok) {
+      return refuse(resume_dependency,
+                    "a hard dependency is not satisfied by current, fresh evidence");
+    }
     note(explanation, Reason::AcceptRecoveryReissueSameFence, to->name.str(),
          "re-issuing the persisted attempt under the new epoch with the same fence",
          previous->fence.value());
-    state.stats.recovery_reissues = saturating_inc(state.stats.recovery_reissues);
     const CommitResult result =
         commit_recovery(request, *runtime, *to, previous->from,
                         Reason::AcceptRecoveryReissueSameFence, CommitMode::Resume, explanation);
@@ -3783,6 +4092,7 @@ RecoveryDecision Fabric::Impl::do_request_failover(const FailoverRequest& reques
       state.stats.failovers_refused = saturating_inc(state.stats.failovers_refused);
       return refuse(result.code, "the re-issued recovery was refused");
     }
+    state.stats.recovery_reissues = saturating_inc(state.stats.recovery_reissues);
     explanation.outcome = Reason::AcceptIntentEmitted;
     explanation.accepted = true;
     explanation.failover_generation = result.plan.generation;
@@ -3899,9 +4209,11 @@ RecoveryDecision Fabric::Impl::do_request_failover(const FailoverRequest& reques
     if (!role_satisfies(request.requester, SourceRole::Operator)) {
       return refuse(Reason::NoAuthority, "requester is not an enrolled operator");
     }
+    if (!runtime->active.has_value()) {
+      return refuse(Reason::InvalidState, "service has no active placement to recover from");
+    }
     trigger_code = Reason::AcceptQualifiedPlannedRecovery;
   }
-
   if (runtime->descriptor.preconditions.contains(Precondition::OperatorAuthorization) &&
       !request.operator_authorized) {
     return refuse(Reason::NoAuthority,
@@ -3961,12 +4273,6 @@ RecoveryDecision Fabric::Impl::do_resolve_ambiguity(const AmbiguityResolution& r
   if (!opened) {
     return refusal_simple(std::move(explanation), Reason::ShuttingDown);
   }
-  if (const RequestCacheEntry* entry = cached(resolution.key); entry != nullptr) {
-    FailoverRequest request;
-    request.key = resolution.key;
-    request.service = resolution.service;
-    return replay_cached(*entry, std::move(explanation), request);
-  }
   ServiceRuntime* runtime = service_of(resolution.service);
   if (runtime == nullptr) {
     return refusal(std::move(explanation), Reason::UnknownService, resolution.service.str(),
@@ -3977,6 +4283,10 @@ RecoveryDecision Fabric::Impl::do_resolve_ambiguity(const AmbiguityResolution& r
         saturating_inc(state.stats.evidence_rejected_unauthorized);
     return refusal(std::move(explanation), Reason::NoAuthority, resolution.resolved_by.str(),
                    "ambiguity resolution requires an enrolled operator");
+  }
+  if (runtime->lifecycle == LifecyclePhase::Withdrawn) {
+    return refusal(std::move(explanation), Reason::ServiceStateIncompatible,
+                   resolution.service.str(), "service is withdrawn");
   }
   if (!runtime->ambiguity_pending) {
     return refusal(std::move(explanation), Reason::AmbiguityAlreadyResolved,
@@ -4009,17 +4319,38 @@ RecoveryDecision Fabric::Impl::do_resolve_ambiguity(const AmbiguityResolution& r
                                                : RecoveryTrigger::OperatorCommand;
 
   if (!resolution.confirm_failure) {
+    std::optional<CancelRegistry::Guard> guard;
+    if (!resolution.key.is_nil()) {
+      guard.emplace(cancels, resolution.key);
+      if (!guard->known() || guard->cancelled()) {
+        return refusal(std::move(explanation),
+                       guard->known() ? Reason::Cancelled : Reason::RequestUnknown,
+                       resolution.service.str(), "the resolution was cancelled before its commit");
+      }
+    }
     ServiceRuntime next = *runtime;
     next.ambiguity_pending = false;
     next.pending_ambiguity = EvidenceId{};
     next.recovery = RecoveryPhase::Refused;
-    next.lifecycle = LifecyclePhase::Failed;
+    // The target is alive, so the placement stands. Its effect has to be verified
+    // again before continuity is claimed.
+    next.lifecycle = serving_phase(*runtime);
     next.continuity = ContinuityClass::None;
     next.last_change = stamp;
     next.last_reason = Reason::AcceptAmbiguityResolvedNoFailover;
+    RequestCacheEntry answer;
+    answer.outcome = Reason::AcceptAmbiguityResolvedNoFailover;
+    answer.accepted = true;
+    answer.generation = next.generation;
+    answer.fence = next.fence;
+    answer.policy_generation = state.policy_generation;
+    answer.topology_generation = state.topology_generation;
+    answer.recorded = stamp;
     RuntimeChange change;
     change.service = resolution.service;
     change.runtime = next;
+    change.key = resolution.key;
+    change.decision = stamped(answer);
     CanonicalWriter writer;
     encode_runtime_change(writer, change);
     std::vector<Record> records;
@@ -4031,12 +4362,12 @@ RecoveryDecision Fabric::Impl::do_resolve_ambiguity(const AmbiguityResolution& r
     }
     state.tick = stamp;
     state.services[resolution.service] = next;
-    state.stats.ambiguity_resolved = saturating_inc(state.stats.ambiguity_resolved);
-    const Reason compact = rotate_if_due();
-    if (compact != Reason::Ok) {
-      return refusal(std::move(explanation), compact, resolution.service.str(),
-                     "compaction failed");
+    remember(resolution.key, answer);
+    if (guard.has_value()) {
+      guard->mark_committed();
     }
+    state.stats.ambiguity_resolved = saturating_inc(state.stats.ambiguity_resolved);
+    rotate(explanation, resolution.service.str());
     explanation.outcome = Reason::AcceptAmbiguityResolvedNoFailover;
     explanation.accepted = true;
     note(explanation, Reason::AcceptAmbiguityResolvedNoFailover, resolution.service.str(),
@@ -4049,12 +4380,16 @@ RecoveryDecision Fabric::Impl::do_resolve_ambiguity(const AmbiguityResolution& r
     return decision;
   }
 
+  if (cancels.is_cancelled(resolution.key)) {
+    return refusal(std::move(explanation), Reason::Cancelled, resolution.service.str(),
+                   "the resolution was cancelled before its commit");
+  }
   // The operator confirmed the disappearance. The evidence is promoted to
   // unambiguous for this service and the recovery proceeds through the ordinary
   // qualification path; nothing is bypassed.
   FailureEvidence promoted = *evidence;
   promoted.ambiguity = AmbiguityState::Unambiguous;
-  promoted.content_digest = Digest{};
+  promoted.content_digest = failure_fingerprint(promoted);
   CanonicalWriter writer;
   encode(writer, promoted);
   std::vector<Record> records;
@@ -4065,25 +4400,17 @@ RecoveryDecision Fabric::Impl::do_resolve_ambiguity(const AmbiguityResolution& r
                    "durable commit failed");
   }
   state.tick = stamp;
-  state.failures[promoted.id] = promoted;
-  state.services[resolution.service].ambiguity_pending = false;
-  state.services[resolution.service].pending_ambiguity = EvidenceId{};
+  apply_failure(promoted);
   state.stats.ambiguity_resolved = saturating_inc(state.stats.ambiguity_resolved);
   note(explanation, Reason::AcceptAmbiguityResolvedFailover, resolution.service.str(),
        "operator confirmed the failure; recovery proceeds through ordinary qualification");
-  return do_request_failover(request, false);
+  return do_request_failover(request, false, std::move(explanation.steps));
 }
 
 RecoveryDecision Fabric::Impl::do_request_failback(const FailbackRequest& request) {
   Explanation explanation = begin_explanation(request.service, request.key);
   if (!opened) {
     return refusal_simple(std::move(explanation), Reason::ShuttingDown);
-  }
-  if (const RequestCacheEntry* entry = cached(request.key); entry != nullptr) {
-    FailoverRequest replay;
-    replay.key = request.key;
-    replay.service = request.service;
-    return replay_cached(*entry, std::move(explanation), replay);
   }
   ServiceRuntime* runtime = service_of(request.service);
   if (runtime == nullptr) {
@@ -4094,6 +4421,14 @@ RecoveryDecision Fabric::Impl::do_request_failback(const FailbackRequest& reques
     state.stats.failbacks_refused = saturating_inc(state.stats.failbacks_refused);
     return refusal(std::move(explanation), code, request.service.str(), std::move(detail), value);
   };
+  if (!role_satisfies(request.requester, SourceRole::Operator)) {
+    state.stats.evidence_rejected_unauthorized =
+        saturating_inc(state.stats.evidence_rejected_unauthorized);
+    return refuse(Reason::NoAuthority, "failback requires an enrolled operator");
+  }
+  if (runtime->lifecycle == LifecyclePhase::Withdrawn) {
+    return refuse(Reason::ServiceStateIncompatible, "service is withdrawn");
+  }
   if (!state.policy.allow_failback) {
     return refuse(Reason::FailbackNotEligible, "the current policy does not permit failback");
   }
@@ -4151,6 +4486,10 @@ RecoveryDecision Fabric::Impl::do_request_failback(const FailbackRequest& reques
       runtime->lifecycle == LifecyclePhase::RecoveryInFlight) {
     return refuse(Reason::FailbackInProgress, "a recovery attempt is already authorized");
   }
+  Reason reject = Reason::Ok;
+  if (evaluate_candidate(*runtime, *record, reject) != Reason::Ok) {
+    return refuse(reject, "the original target is not eligible");
+  }
 
   const Reason dependency_code = qualify_dependencies(*runtime, explanation);
   if (dependency_code != Reason::Ok) {
@@ -4165,13 +4504,10 @@ RecoveryDecision Fabric::Impl::do_request_failback(const FailbackRequest& reques
       commit_recovery(FailoverRequest{request.key, request.service, RecoveryTrigger::OperatorCommand,
                                       EvidenceId{}, request.requester, true},
                       *runtime, *record, from, Reason::AcceptFailbackGenerationFresh,
-                      CommitMode::Failover, explanation);
+                      CommitMode::Failback, explanation);
   if (result.code != Reason::Ok) {
     return refuse(result.code, "the failback commit was refused");
   }
-  ServiceRuntime& updated = state.services[request.service];
-  updated.pre_failover_target.reset();
-  updated.failover_recorded = false;
   explanation.outcome = Reason::AcceptFailbackGenerationFresh;
   explanation.accepted = true;
   explanation.failover_generation = result.plan.generation;
@@ -4203,6 +4539,17 @@ RecoveryDecision Fabric::Impl::do_acknowledge_intent(const IntentAck& ack) {
     return refusal(std::move(explanation), Reason::NoFailoverInProgress, std::string{},
                    "no attempt matches the acknowledgement", ack.attempt.value());
   }
+  if (config.require_enrolled_effect_reporter &&
+      !role_satisfies(ack.executor, SourceRole::EffectReporter)) {
+    state.stats.evidence_rejected_unauthorized =
+        saturating_inc(state.stats.evidence_rejected_unauthorized);
+    return refusal(std::move(explanation), Reason::EffectReporterUnauthorized, ack.executor.str(),
+                   "the executor is not an enrolled effect reporter");
+  }
+  if (runtime->lifecycle == LifecyclePhase::Withdrawn) {
+    return refusal(std::move(explanation), Reason::ServiceStateIncompatible,
+                   runtime->descriptor.name.str(), "service is withdrawn");
+  }
   explanation.service = runtime->descriptor.name;
   explanation.epoch = state.epoch;
   explanation.policy_generation = state.policy_generation;
@@ -4228,8 +4575,32 @@ RecoveryDecision Fabric::Impl::do_acknowledge_intent(const IntentAck& ack) {
                    runtime->descriptor.name.str(), "the attempt record is missing");
   }
   if (attempt->acknowledged) {
-    return refusal(std::move(explanation), Reason::AcceptDuplicateIdempotent,
-                   runtime->descriptor.name.str(), "the attempt was already acknowledged");
+    if (ack.accepted != (attempt->outcome != AttemptOutcome::Refused)) {
+      return refusal(std::move(explanation), Reason::TransitionRefused,
+                     runtime->descriptor.name.str(),
+                     "the attempt was already acknowledged with the other answer");
+    }
+    explanation.outcome = Reason::AcceptDuplicateIdempotent;
+    explanation.accepted = ack.accepted;
+    note(explanation, Reason::AcceptDuplicateIdempotent, runtime->descriptor.name.str(),
+         "the attempt was already acknowledged");
+    RecoveryDecision decision;
+    decision.outcome = explanation.outcome;
+    decision.accepted = explanation.accepted;
+    decision.duplicate = true;
+    decision.explanation = std::move(explanation);
+    record_explanation(decision.explanation);
+    return decision;
+  }
+  if (attempt->epoch != state.epoch) {
+    return refusal(std::move(explanation), Reason::AuthoritySuperseded,
+                   runtime->descriptor.name.str(),
+                   "the attempt was issued before a restart and has not been resumed",
+                   attempt->epoch.value());
+  }
+  if (runtime->lifecycle == LifecyclePhase::Failed) {
+    return refusal(std::move(explanation), Reason::NoFailoverInProgress,
+                   runtime->descriptor.name.str(), "the attempt is over");
   }
   LogicalTick stamp;
   if (!peek_tick(stamp)) {
@@ -4285,10 +4656,7 @@ RecoveryDecision Fabric::Impl::do_acknowledge_intent(const IntentAck& ack) {
   const ServiceName service = runtime->descriptor.name;
   state.tick = stamp;
   state.services[service] = next;
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return refusal(std::move(explanation), compact, service.str(), "compaction failed");
-  }
+  rotate(explanation, service.str());
   explanation.outcome = ack.accepted ? Reason::AcceptIntentEmitted : Reason::TransitionRefused;
   explanation.accepted = ack.accepted;
   note(explanation, explanation.outcome, ack.executor.str(),
@@ -4331,6 +4699,9 @@ RecoveryDecision Fabric::Impl::do_report_effect(const EffectReport& report) {
   if (report.provenance.boot != state.boot) {
     return refuse(Reason::BootMismatch, "the effect was reported during a previous boot",
                   report.provenance.boot.value());
+  }
+  if (runtime->lifecycle == LifecyclePhase::Withdrawn) {
+    return refuse(Reason::ServiceStateIncompatible, "service is withdrawn");
   }
   if (runtime->current_attempt.is_nil()) {
     return refuse(Reason::NoFailoverInProgress, "no recovery attempt is outstanding");
@@ -4381,7 +4752,12 @@ RecoveryDecision Fabric::Impl::do_report_effect(const EffectReport& report) {
       return decision;
     }
   }
-  if (runtime->recovery == RecoveryPhase::Verified && report.kind != EffectKind::ServiceHealthy) {
+  if (runtime->lifecycle == LifecyclePhase::Failed) {
+    return refuse(Reason::NoFailoverInProgress,
+                  "the attempt is over; no further effect is accepted");
+  }
+  // After a restart the claim is gone and the effect has to be verified again.
+  if (runtime->effect_verified && report.kind != EffectKind::ServiceHealthy) {
     return refuse(Reason::EffectAlreadyVerified,
                   "the attempt is already verified; no further effect is accepted");
   }
@@ -4392,7 +4768,9 @@ RecoveryDecision Fabric::Impl::do_report_effect(const EffectReport& report) {
   }
 
   ServiceRuntime next = *runtime;
-  next.effects_seen.push_back(report.id);
+  if (!report.id.is_nil()) {
+    next.effects_seen.push_back(report.id);
+  }
   while (next.effects_seen.size() > config.max_attempt_history) {
     next.effects_seen.pop_front();
   }
@@ -4428,6 +4806,7 @@ RecoveryDecision Fabric::Impl::do_report_effect(const EffectReport& report) {
                         "generation",
                         runtime->descriptor.last_known_state_generation.value());
         }
+        next.descriptor.last_known_state_generation = report.state_generation;
         next.state_transfer_verified = true;
         next.last_reason = Reason::AcceptStateTransferVerified;
         outcome = Reason::AcceptStateTransferVerified;
@@ -4440,9 +4819,10 @@ RecoveryDecision Fabric::Impl::do_report_effect(const EffectReport& report) {
         }
         next.effect_verified = true;
         next.recovery = RecoveryPhase::Verified;
-        next.lifecycle = LifecyclePhase::FallbackActive;
+        next.lifecycle = serving_phase(*runtime);
         next.attempts_since_verified = 0;
-        if (runtime->descriptor.statefulness == Statefulness::Stateless) {
+        if (runtime->descriptor.statefulness == Statefulness::Stateless &&
+            !runtime->descriptor.preconditions.contains(Precondition::StateTransfer)) {
           next.continuity = ContinuityClass::Full;
           next.last_reason = Reason::AcceptContinuityVerified;
           outcome = Reason::AcceptContinuityVerified;
@@ -4463,6 +4843,11 @@ RecoveryDecision Fabric::Impl::do_report_effect(const EffectReport& report) {
       default:
         return refuse(Reason::EffectUnsupportedKind, "unsupported effect kind");
     }
+  }
+  if (AttemptRecord* attempt = next.current_attempt_record(); attempt != nullptr) {
+    attempt->outcome =
+        next.effect_verified ? AttemptOutcome::Verified : AttemptOutcome::EffectReported;
+    attempt->last_reason = next.last_reason;
   }
 
   RuntimeChange change;
@@ -4489,10 +4874,7 @@ RecoveryDecision Fabric::Impl::do_report_effect(const EffectReport& report) {
       state.stats.effects_verified = saturating_inc(state.stats.effects_verified);
     }
   }
-  const Reason compact = rotate_if_due();
-  if (compact != Reason::Ok) {
-    return refuse(compact, "compaction failed");
-  }
+  rotate(explanation, report.service.str());
 
   explanation.outcome = outcome;
   explanation.accepted = report.result != EffectResult::Negative &&
@@ -4528,7 +4910,9 @@ Reason Fabric::Impl::recover_from_store(std::vector<Record>& records) {
   return Reason::Ok;
 }
 
-void Fabric::Impl::apply_restart_recovery() {
+/// Returns false when no newer epoch or boot exists. Starting over at one would
+/// make what earlier runs stamped current again.
+bool Fabric::Impl::apply_restart_recovery() {
   const RecoveryReport store_report = restart.store;
   restart = RestartSummary{};
   restart.store = store_report;
@@ -4536,23 +4920,25 @@ void Fabric::Impl::apply_restart_recovery() {
 
   const std::optional<CoordinatorEpoch> next_epoch = state.epoch.successor();
   const std::optional<BootId> next_boot = state.boot.successor();
-  state.epoch = next_epoch.value_or(CoordinatorEpoch::from_value(1));
-  state.boot = next_boot.value_or(BootId::from_value(1));
-  if (state.epoch.is_initial()) {
-    state.epoch = CoordinatorEpoch::from_value(1);
+  if (!next_epoch.has_value() || !next_boot.has_value()) {
+    return false;
   }
-  if (state.boot.is_initial()) {
-    state.boot = BootId::from_value(1);
-  }
+  state.epoch = *next_epoch;
+  state.boot = *next_boot;
   restart.epoch = state.epoch;
   restart.boot = state.boot;
 
   u32 attempts_unknown = 0;
   for (auto& entry : state.services) {
     ServiceRuntime& runtime = entry.second;
+    if (runtime.lifecycle == LifecyclePhase::Withdrawn) {
+      continue;
+    }
     bool downgraded = false;
     for (AttemptRecord& attempt : runtime.history) {
-      if (attempt.durable_committed && !attempt.acknowledged) {
+      if (attempt.durable_committed && !attempt.acknowledged &&
+          (attempt.outcome == AttemptOutcome::Committed ||
+           attempt.outcome == AttemptOutcome::OutcomeUnknown)) {
         attempt.outcome = AttemptOutcome::OutcomeUnknown;
         attempt.restart_downgraded = true;
         attempt.last_reason = Reason::RestartConservativeDowngrade;
@@ -4565,6 +4951,9 @@ void Fabric::Impl::apply_restart_recovery() {
       case RecoveryPhase::Authorized:
       case RecoveryPhase::ActivationRequested:
       case RecoveryPhase::EffectReported:
+        if (runtime.lifecycle == LifecyclePhase::Failed) {
+          break;  // the attempt is over, nothing is left to resume
+        }
         runtime.recovery = RecoveryPhase::IntentRecorded;
         runtime.lifecycle = LifecyclePhase::RecoveryPending;
         runtime.last_reason = Reason::RestartConservativeDowngrade;
@@ -4601,6 +4990,7 @@ void Fabric::Impl::apply_restart_recovery() {
   }
   restart.failure_evidence_invalidated = static_cast<u32>(state.failures.size());
   restart.conservative = true;
+  return true;
 }
 
 Reason Fabric::Impl::open() {
@@ -4608,10 +4998,24 @@ Reason Fabric::Impl::open() {
   if (opened) {
     return Reason::InvalidState;
   }
+  const Reason code = open_locked();
+  if (code != Reason::Ok) {
+    // Nothing of a refused store stays, and its files are not held open.
+    store.reset();
+    state = State{};
+    return code;
+  }
+  cancels.clear();
+  intents.reopen();
+  opened = true;
+  return Reason::Ok;
+}
+
+Reason Fabric::Impl::open_locked() {
   state = State{};
   state.policy = config.initial_policy;
   if (!valid_policy(state.policy)) {
-    state.policy = PolicyDescriptor{};
+    return Reason::ImpossibleValue;
   }
   state.policy_generation = state.policy.generation;
   state.epoch = CoordinatorEpoch::from_value(1);
@@ -4619,11 +5023,10 @@ Reason Fabric::Impl::open() {
   state.tick = LogicalTick::zero();
   state.topology_generation = TopologyGeneration::initial();
   explanations.clear();
-  intents.reopen();
   restart = RestartSummary{};
-
+  restart.epoch = state.epoch;
+  restart.boot = state.boot;
   if (!config.store_directory.has_value()) {
-    opened = true;
     return Reason::Ok;
   }
 
@@ -4668,7 +5071,9 @@ Reason Fabric::Impl::open() {
   }
 
   if (recovered) {
-    apply_restart_recovery();
+    if (!apply_restart_recovery()) {
+      return Reason::GenerationExhausted;
+    }
     CanonicalWriter writer;
     writer.put_u64(state.epoch.value());
     writer.put_u64(state.boot.value());
@@ -4678,12 +5083,9 @@ Reason Fabric::Impl::open() {
     if (code != Reason::Ok) {
       return code;
     }
-    const Reason compact = rotate_if_due();
-    if (compact != Reason::Ok) {
-      return compact;
-    }
+    // The journal goes on when this fails; the next commit tries it again.
+    (void)rotate_if_due();
   }
-  opened = true;
   return Reason::Ok;
 }
 
@@ -4701,6 +5103,10 @@ Reason Fabric::Impl::close() {
 FenceVerdict Fabric::Impl::verify_fence(const FenceCheck& check) const {
   std::lock_guard<std::mutex> guard(mutex);
   FenceVerdict verdict;
+  if (!opened) {
+    verdict.code = Reason::ShuttingDown;
+    return verdict;
+  }
   const auto fence = state.fences.find(check.service);
   if (fence != state.fences.end()) {
     verdict.current = fence->second.token;
@@ -4711,7 +5117,9 @@ FenceVerdict Fabric::Impl::verify_fence(const FenceCheck& check) const {
     verdict.had_witness = true;
     verdict.fenced_incarnation = witness->incarnation;
   }
-  if (fence == state.fences.end()) {
+  const ServiceRuntime* runtime = service_of(check.service);
+  if (fence == state.fences.end() || runtime == nullptr ||
+      runtime->lifecycle == LifecyclePhase::Withdrawn) {
     verdict.code = Reason::NoAuthority;
     return verdict;
   }
@@ -4816,7 +5224,7 @@ Reason Fabric::enroll_source(SourceName source, SourceRole role, Explanation* ex
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(ServiceName{}, RequestKey{});
   const Reason code = impl_->do_enroll_source(source, role, local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
@@ -4825,7 +5233,7 @@ Reason Fabric::register_service(const ServiceDescriptor& descriptor, SourceName 
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(descriptor.name, RequestKey{});
   const Reason code = impl_->do_register_service(descriptor, registrar, local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
@@ -4834,7 +5242,7 @@ Reason Fabric::register_target(const TargetRecord& target, SourceName registrar,
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(ServiceName{}, RequestKey{});
   const Reason code = impl_->do_register_target(target, registrar, local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
@@ -4843,7 +5251,7 @@ Reason Fabric::set_topology_generation(TopologyGeneration generation, SourceName
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(ServiceName{}, RequestKey{});
   const Reason code = impl_->do_set_topology_generation(generation, reporter, local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
@@ -4851,7 +5259,7 @@ Reason Fabric::set_policy(const PolicyDescriptor& policy, Explanation* explanati
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(ServiceName{}, RequestKey{});
   const Reason code = impl_->do_set_policy(policy, local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
@@ -4860,7 +5268,7 @@ Reason Fabric::withdraw_service(ServiceName service, SourceName requester,
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(service, RequestKey{});
   const Reason code = impl_->do_withdraw_service(service, requester, local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
@@ -4868,7 +5276,7 @@ Reason Fabric::retire_target(TargetName target, SourceName requester, Explanatio
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(ServiceName{}, RequestKey{});
   const Reason code = impl_->do_retire_target(target, requester, local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
@@ -4876,7 +5284,7 @@ Reason Fabric::ingest_capability(const CapabilityEvidence& evidence, Explanation
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(ServiceName{}, RequestKey{});
   const Reason code = impl_->do_ingest_capability(evidence, local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
@@ -4884,7 +5292,7 @@ Reason Fabric::ingest_failure(FailureEvidence evidence, Explanation* explanation
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(evidence.service, RequestKey{});
   const Reason code = impl_->do_ingest_failure(std::move(evidence), local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
@@ -4893,122 +5301,33 @@ Reason Fabric::ingest_dependency(const DependencyObservation& observation,
   std::lock_guard<std::mutex> guard(impl_->mutex);
   Explanation local = impl_->begin_explanation(observation.service, RequestKey{});
   const Reason code = impl_->do_ingest_dependency(observation, local);
-  impl_->finish_ingest_explanation(local, explanation);
+  impl_->finish_ingest_explanation(code, local, explanation);
   return code;
 }
 
 RecoveryDecision Fabric::establish_placement(const PlacementRequest& request) {
-  std::lock_guard<std::mutex> guard(impl_->mutex);
-  if (!request.key.is_nil()) {
-    if (const RequestCacheEntry* entry = impl_->cached(request.key); entry != nullptr) {
-      Explanation local = impl_->begin_explanation(request.service, request.key);
-      FailoverRequest replay;
-      replay.key = request.key;
-      replay.service = request.service;
-      return impl_->replay_cached(*entry, std::move(local), replay);
-    }
-  }
-  const Reason registered = impl_->begin_request(request.key);
-  if (registered != Reason::Ok) {
-    Explanation local = impl_->begin_explanation(request.service, request.key);
-    return impl_->refusal(std::move(local), registered, request.service.str(),
-                          registered == Reason::QueueCapacityExceeded
-                              ? "cancellation registry is full"
-                              : "request key is already in flight");
-  }
-  RecoveryDecision decision = impl_->do_establish_placement(request);
-  impl_->cancels.release_if_active(request.key);
-  return decision;
+  return impl_->keyed(RequestKind::Placement, request.key, request.service, fingerprint_of(request),
+                      [&]() { return impl_->do_establish_placement(request); });
 }
 
 RecoveryDecision Fabric::request_failover(const FailoverRequest& request) {
-  std::lock_guard<std::mutex> guard(impl_->mutex);
-  if (!request.key.is_nil()) {
-    if (const RequestCacheEntry* entry = impl_->cached(request.key); entry != nullptr) {
-      Explanation local = impl_->begin_explanation(request.service, request.key);
-      return impl_->replay_cached(*entry, std::move(local), request);
-    }
-  }
-  const Reason registered = impl_->begin_request(request.key);
-  if (registered != Reason::Ok) {
-    Explanation local = impl_->begin_explanation(request.service, request.key);
-    return impl_->refusal(std::move(local), registered, request.service.str(),
-                          registered == Reason::QueueCapacityExceeded
-                              ? "cancellation registry is full"
-                              : "request key is already in flight");
-  }
-  RecoveryDecision decision = impl_->do_request_failover(request, false);
-  impl_->cancels.release_if_active(request.key);
-  return decision;
+  return impl_->keyed(RequestKind::Failover, request.key, request.service, fingerprint_of(request),
+                      [&]() { return impl_->do_request_failover(request, false); });
 }
 
 RecoveryDecision Fabric::resume_recovery(const FailoverRequest& request) {
-  std::lock_guard<std::mutex> guard(impl_->mutex);
-  if (!request.key.is_nil()) {
-    if (const RequestCacheEntry* entry = impl_->cached(request.key); entry != nullptr) {
-      Explanation local = impl_->begin_explanation(request.service, request.key);
-      return impl_->replay_cached(*entry, std::move(local), request);
-    }
-  }
-  const Reason registered = impl_->begin_request(request.key);
-  if (registered != Reason::Ok) {
-    Explanation local = impl_->begin_explanation(request.service, request.key);
-    return impl_->refusal(std::move(local), registered, request.service.str(),
-                          registered == Reason::QueueCapacityExceeded
-                              ? "cancellation registry is full"
-                              : "request key is already in flight");
-  }
-  RecoveryDecision decision = impl_->do_request_failover(request, true);
-  impl_->cancels.release_if_active(request.key);
-  return decision;
+  return impl_->keyed(RequestKind::Resume, request.key, request.service, fingerprint_of(request),
+                      [&]() { return impl_->do_request_failover(request, true); });
 }
 
 RecoveryDecision Fabric::resolve_ambiguity(const AmbiguityResolution& resolution) {
-  std::lock_guard<std::mutex> guard(impl_->mutex);
-  if (!resolution.key.is_nil()) {
-    if (const RequestCacheEntry* entry = impl_->cached(resolution.key); entry != nullptr) {
-      Explanation local = impl_->begin_explanation(resolution.service, resolution.key);
-      FailoverRequest replay;
-      replay.key = resolution.key;
-      replay.service = resolution.service;
-      return impl_->replay_cached(*entry, std::move(local), replay);
-    }
-  }
-  const Reason registered = impl_->begin_request(resolution.key);
-  if (registered != Reason::Ok) {
-    Explanation local = impl_->begin_explanation(resolution.service, resolution.key);
-    return impl_->refusal(std::move(local), registered, resolution.service.str(),
-                          registered == Reason::QueueCapacityExceeded
-                              ? "cancellation registry is full"
-                              : "request key is already in flight");
-  }
-  RecoveryDecision decision = impl_->do_resolve_ambiguity(resolution);
-  impl_->cancels.release_if_active(resolution.key);
-  return decision;
+  return impl_->keyed(RequestKind::AmbiguityResolution, resolution.key, resolution.service, fingerprint_of(resolution),
+                      [&]() { return impl_->do_resolve_ambiguity(resolution); });
 }
 
 RecoveryDecision Fabric::request_failback(const FailbackRequest& request) {
-  std::lock_guard<std::mutex> guard(impl_->mutex);
-  if (!request.key.is_nil()) {
-    if (const RequestCacheEntry* entry = impl_->cached(request.key); entry != nullptr) {
-      Explanation local = impl_->begin_explanation(request.service, request.key);
-      FailoverRequest replay;
-      replay.key = request.key;
-      replay.service = request.service;
-      return impl_->replay_cached(*entry, std::move(local), replay);
-    }
-  }
-  const Reason registered = impl_->begin_request(request.key);
-  if (registered != Reason::Ok) {
-    Explanation local = impl_->begin_explanation(request.service, request.key);
-    return impl_->refusal(std::move(local), registered, request.service.str(),
-                          registered == Reason::QueueCapacityExceeded
-                              ? "cancellation registry is full"
-                              : "request key is already in flight");
-  }
-  RecoveryDecision decision = impl_->do_request_failback(request);
-  impl_->cancels.release_if_active(request.key);
-  return decision;
+  return impl_->keyed(RequestKind::Failback, request.key, request.service, fingerprint_of(request),
+                      [&]() { return impl_->do_request_failback(request); });
 }
 
 RecoveryDecision Fabric::acknowledge_intent(const IntentAck& ack) {
@@ -5022,11 +5341,13 @@ RecoveryDecision Fabric::report_effect(const EffectReport& report) {
 }
 
 Reason Fabric::cancel(RequestKey key, Explanation* explanation) {
-  std::lock_guard<std::mutex> guard(impl_->mutex);
-  Explanation local = impl_->begin_explanation(ServiceName{}, key);
+  // Recorded before the state lock is taken: the request holds that one until it
+  // is over.
   bool too_late = false;
   bool unknown = false;
   const bool recorded = impl_->cancels.cancel(key, too_late, unknown);
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  Explanation local = impl_->begin_explanation(ServiceName{}, key);
   Reason code = Reason::Cancelled;
   if (recorded) {
     impl_->state.stats.requests_cancelled = saturating_inc(impl_->state.stats.requests_cancelled);

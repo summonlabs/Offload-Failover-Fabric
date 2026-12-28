@@ -146,6 +146,10 @@ OFF_TEST(concurrency, concurrent_queries_never_observe_torn_state) {
                                   fixture.failure_source)
                   .value() > 0);
   }
+  // The writer may be done before the first reader runs.
+  while (observations.load() == 0) {
+    std::this_thread::yield();
+  }
   stop.store(true);
   for (std::thread& reader : readers) {
     reader.join();

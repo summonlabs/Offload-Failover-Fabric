@@ -3,7 +3,11 @@ project(OffloadFailoverFabricDownstream LANGUAGES CXX)
 
 # The consumer uses only the installed package: no source paths, no exported
 # warning flags, no build-tree includes.
-find_package(OffloadFailoverFabric 1.0 REQUIRED CONFIG)
+# OFF_BUILD_DOWNSTREAM_EXAMPLE builds it next to the library, before anything is
+# installed.
+if(NOT TARGET OffloadFailoverFabric::offload_failover_fabric)
+  find_package(OffloadFailoverFabric 1.0 REQUIRED CONFIG)
+endif()
 
 add_executable(off_downstream main.cpp)
 target_link_libraries(off_downstream PRIVATE OffloadFailoverFabric::offload_failover_fabric)

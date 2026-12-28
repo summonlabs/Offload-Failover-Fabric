@@ -518,11 +518,11 @@ OFF_TEST(process, concurrent_clients_cannot_double_commit) {
   OFF_REQUIRE(current_epoch(setup, epoch, boot));
   OFF_CHECK(off::reason_is_accept(fail(setup, "t1", 1, epoch, boot)));
 
-  constexpr int kClients = 4;
+  constexpr std::size_t kClients = 4;
   std::vector<off::Reason> outcomes(kClients, off::Reason::Internal);
-  std::vector<bool> accepted(kClients, false);
+  std::vector<char> accepted(kClients, 0);  // written by several threads
   std::vector<std::thread> workers;
-  for (int index = 0; index < kClients; ++index) {
+  for (std::size_t index = 0; index < kClients; ++index) {
     workers.emplace_back([&daemon, &outcomes, &accepted, index]() {
       Client client;
       if (!client.connect(daemon.host, daemon.port)) {
@@ -530,7 +530,7 @@ OFF_TEST(process, concurrent_clients_cannot_double_commit) {
       }
       off::WireResponse response;
       outcomes[index] = request_failover(client, 77, failover_body(1, false), response);
-      accepted[index] = response.accepted;
+      accepted[index] = response.accepted ? 1 : 0;
       client.close();
     });
   }
@@ -538,8 +538,8 @@ OFF_TEST(process, concurrent_clients_cannot_double_commit) {
     worker.join();
   }
   int committed = 0;
-  for (int index = 0; index < kClients; ++index) {
-    if (accepted[index]) {
+  for (std::size_t index = 0; index < kClients; ++index) {
+    if (accepted[index] != 0) {
       ++committed;
     }
     OFF_CHECK(outcomes[index] == off::Reason::AcceptIntentEmitted ||

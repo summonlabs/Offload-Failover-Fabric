@@ -17,9 +17,13 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -29,11 +33,19 @@ namespace {
 
 #ifdef _WIN32
 using socket_handle = SOCKET;
+using socket_length = int;
+using transfer_size = int;
+constexpr int kSendFlags = 0;
 constexpr socket_handle kInvalidSocketHandle = INVALID_SOCKET;
 [[nodiscard]] int socket_last_error() noexcept { return ::WSAGetLastError(); }
 void socket_close(socket_handle handle) noexcept { ::closesocket(handle); }
 #else
 using socket_handle = int;
+using socket_length = socklen_t;
+using transfer_size = std::size_t;
+/// A peer that went away is an error of the call, not a signal that ends the
+/// process.
+constexpr int kSendFlags = MSG_NOSIGNAL;
 constexpr socket_handle kInvalidSocketHandle = -1;
 [[nodiscard]] int socket_last_error() noexcept { return errno; }
 void socket_close(socket_handle handle) noexcept { ::close(handle); }
@@ -143,17 +155,6 @@ constexpr RequestEntry kWireRequests[] = {
     {WireRequestKind::Shutdown, "shutdown"},
 };
 
-[[nodiscard]] WireResponse refusal_response(Reason code) {
-  WireResponse response;
-  response.status = code;
-  response.accepted = false;
-  JsonValue object;
-  object.set("accepted", JsonValue(false));
-  object.set("status", reason_json(code));
-  response.body = object.dump();
-  return response;
-}
-
 [[nodiscard]] WireResponse reason_response(Reason code, const Explanation& explanation) {
   WireResponse response;
   response.status = code;
@@ -175,7 +176,12 @@ constexpr RequestEntry kWireRequests[] = {
   return response;
 }
 
-[[nodiscard]] Explanation blank_explanation() { return Explanation{}; }
+/// A body may fill a frame. The bound of a canonical text is meant for names.
+[[nodiscard]] CanonicalLimits response_limits() {
+  CanonicalLimits limits;
+  limits.max_text_bytes = kAbsoluteMaxFramePayload;
+  return limits;
+}
 
 }  // namespace
 
@@ -326,7 +332,7 @@ Reason decode_request(const u8* data, std::size_t size, WireRequest& out) {
 }
 
 Reason encode_response(const WireResponse& response, std::vector<u8>& out, std::size_t max_payload) {
-  CanonicalWriter writer;
+  CanonicalWriter writer(response_limits());
   writer.put_u16(static_cast<u16>(response.status));
   writer.put_bool(response.accepted);
   writer.put_bool(response.duplicate);
@@ -344,7 +350,7 @@ Reason encode_response(const WireResponse& response, std::vector<u8>& out, std::
 }
 
 Reason decode_response(const u8* data, std::size_t size, WireResponse& out) {
-  CanonicalReader reader(data, size);
+  CanonicalReader reader(data, size, response_limits());
   u16 status = 0;
   if (!reader.get_u16(status) || !reader.get_bool(out.accepted) ||
       !reader.get_bool(out.duplicate) || !reader.get_text(out.body)) {
@@ -718,12 +724,16 @@ SocketRuntime::~SocketRuntime() {
 
 Socket::~Socket() { close(); }
 
-Socket::Socket(Socket&& other) noexcept : handle_(other.handle_) { other.handle_ = 0; }
+Socket::Socket(Socket&& other) noexcept
+    : handle_(other.handle_), interrupted_(other.interrupted_.load()) {
+  other.handle_ = 0;
+}
 
 Socket& Socket::operator=(Socket&& other) noexcept {
   if (this != &other) {
     close();
     handle_ = other.handle_;
+    interrupted_.store(other.interrupted_.load());
     other.handle_ = 0;
   }
   return *this;
@@ -738,7 +748,18 @@ void Socket::close() noexcept {
   }
 }
 
-void Socket::interrupt() noexcept { close(); }
+void Socket::interrupt() noexcept {
+  interrupted_.store(true);
+  if (handle_valid(handle_)) {
+#ifdef _WIN32
+    (void)::shutdown(to_handle(handle_), SD_BOTH);
+    // A receive that waits already does not notice the shutdown.
+    (void)::CancelIoEx(reinterpret_cast<HANDLE>(to_handle(handle_)), nullptr);
+#else
+    (void)::shutdown(to_handle(handle_), SHUT_RDWR);
+#endif
+  }
+}
 
 void Socket::shutdown_send() noexcept {
   if (handle_valid(handle_)) {
@@ -781,7 +802,7 @@ std::optional<Socket> Socket::listen_on(const std::string& host, u16 port, u16& 
     (void)::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR,
                        reinterpret_cast<const char*>(&reuse), static_cast<int>(sizeof(reuse)));
 #endif
-    if (::bind(handle, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == 0 &&
+    if (::bind(handle, entry->ai_addr, static_cast<socket_length>(entry->ai_addrlen)) == 0 &&
         ::listen(handle, SOMAXCONN) == 0) {
       break;
     }
@@ -794,7 +815,7 @@ std::optional<Socket> Socket::listen_on(const std::string& host, u16 port, u16& 
     return std::nullopt;
   }
   sockaddr_in address{};
-  int length = static_cast<int>(sizeof(address));
+  socket_length length = static_cast<socket_length>(sizeof(address));
   if (::getsockname(handle, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
     socket_close(handle);
     error = "getsockname failed";
@@ -822,7 +843,7 @@ std::optional<Socket> Socket::connect_to(const std::string& host, u16 port, std:
     if (handle == kInvalidSocketHandle) {
       continue;
     }
-    if (::connect(handle, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == 0) {
+    if (::connect(handle, entry->ai_addr, static_cast<socket_length>(entry->ai_addrlen)) == 0) {
       break;
     }
     socket_close(handle);
@@ -842,11 +863,24 @@ std::optional<Socket> Socket::accept(std::string& error) const {
     error = "socket is closed";
     return std::nullopt;
   }
-  sockaddr_in address{};
-  int length = static_cast<int>(sizeof(address));
   for (;;) {
-    const socket_handle accepted =
-        ::accept(to_handle(handle_), reinterpret_cast<sockaddr*>(&address), &length);
+    // A pending accept does not end when a listening socket is shut down on every
+    // system, so the wait for a connection looks at the flag itself.
+    fd_set ready;
+    FD_ZERO(&ready);
+    FD_SET(to_handle(handle_), &ready);
+    timeval slice{};
+    slice.tv_usec = 50000;
+    const int waiting =
+        ::select(static_cast<int>(handle_) + 1, &ready, nullptr, nullptr, &slice);
+    if (interrupted_.load()) {
+      error = "listening socket was closed";
+      return std::nullopt;
+    }
+    if (waiting == 0) {
+      continue;
+    }
+    const socket_handle accepted = ::accept(to_handle(handle_), nullptr, nullptr);
     if (accepted == kInvalidSocketHandle) {
       const int code = socket_last_error();
 #ifdef _WIN32
@@ -880,8 +914,13 @@ bool Socket::send_all(const u8* data, std::size_t size) noexcept {
   std::size_t sent = 0;
   while (sent < size) {
     const std::size_t chunk = (std::min)(size - sent, static_cast<std::size_t>(1U << 20U));
-    const int written = ::send(to_handle(handle_), reinterpret_cast<const char*>(data + sent),
-                               static_cast<int>(chunk), 0);
+    const auto written = ::send(to_handle(handle_), reinterpret_cast<const char*>(data + sent),
+                                static_cast<transfer_size>(chunk), kSendFlags);
+#ifndef _WIN32
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
+#endif
     if (written <= 0) {
       return false;
     }
@@ -896,8 +935,13 @@ bool Socket::recv_exact(u8* data, std::size_t size) noexcept {
   }
   std::size_t received = 0;
   while (received < size) {
-    const int got = ::recv(to_handle(handle_), reinterpret_cast<char*>(data + received),
-                           static_cast<int>(size - received), 0);
+    const auto got = ::recv(to_handle(handle_), reinterpret_cast<char*>(data + received),
+                            static_cast<transfer_size>(size - received), 0);
+#ifndef _WIN32
+    if (got < 0 && errno == EINTR) {
+      continue;
+    }
+#endif
     if (got <= 0) {
       return false;
     }

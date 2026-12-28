@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -43,6 +44,11 @@ struct Context {
 int fail(const std::string& message) {
   std::fprintf(stderr, "off: %s\n", message.c_str());
   return 1;
+}
+
+bool refuse(const std::string& message) {
+  (void)fail(message);
+  return false;
 }
 
 bool parse_u64(const std::string& text, u64& out) { return off::parse_decimal(text, out); }
@@ -156,33 +162,104 @@ struct Args {
     }
     return parsed;
   }
+
+  /// A switch is 0 or 1. Anything else is a mistake, not a yes.
+  [[nodiscard]] bool boolean(const std::string& name, bool fallback, bool& ok) const {
+    const u64 value = number(name, fallback ? 1 : 0, ok);
+    if (value > 1) {
+      ok = false;
+    }
+    return value == 1;
+  }
 };
 
+/// Every flag has a value and is given once. A flag without its value would
+/// otherwise read as "none", also where that drops a requirement.
 bool parse_args(const std::vector<std::string>& tokens, Args& out) {
   for (std::size_t index = 0; index < tokens.size(); ++index) {
     const std::string& token = tokens[index];
     if (token.size() > 2 && token[0] == '-' && token[1] == '-') {
       const std::size_t equals = token.find('=');
+      const std::string name =
+          token.substr(2, equals == std::string::npos ? std::string::npos : equals - 2);
+      if (out.has(name)) {
+        return false;
+      }
       if (equals != std::string::npos) {
-        out.flags.emplace_back(token.substr(2, equals - 2), token.substr(equals + 1));
+        out.flags.emplace_back(name, token.substr(equals + 1));
         continue;
       }
-      const std::string name = token.substr(2);
-      if (index + 1 < tokens.size() && tokens[index + 1].size() >= 2 && tokens[index + 1][0] == '-' &&
-          tokens[index + 1][1] == '-') {
-        out.flags.emplace_back(name, std::string{});
-        continue;
+      if (index + 1 >= tokens.size() ||
+          (tokens[index + 1].size() >= 2 && tokens[index + 1][0] == '-' &&
+           tokens[index + 1][1] == '-')) {
+        return false;
       }
-      if (index + 1 < tokens.size()) {
-        out.flags.emplace_back(name, tokens[++index]);
-        continue;
-      }
-      out.flags.emplace_back(name, std::string{});
+      out.flags.emplace_back(name, tokens[++index]);
       continue;
     }
     out.positional.push_back(token);
   }
   return true;
+}
+
+/// What a command takes. A misspelled flag is refused: "--ambigous 1" must not
+/// become a report without ambiguity.
+struct CommandShape {
+  std::string_view name;
+  std::size_t positional;
+  std::string_view flags;  // each one between two spaces
+};
+
+constexpr CommandShape kCommandShapes[] = {
+    {"view", 0, " "},
+    {"export", 0, " "},
+    {"stats", 0, " "},
+    {"recovery", 0, " "},
+    {"intents", 0, " "},
+    {"pull", 0, " "},
+    {"explain", 1, " "},
+    {"enroll", 2, " "},
+    {"service", 3, " caps deps pre state-gen registrar "},
+    {"target", 7, " registrar "},
+    {"topology", 2, " "},
+    {"policy", 2,
+     " max-attempts max-plan-steps candidates evidence-max-age dependency-depth allow-degraded "
+     "allow-failback require-operator-ambiguous "},
+    {"withdraw", 2, " "},
+    {"place", 3, " key "},
+    {"capability", 6, " topology "},
+    {"fail", 5, " ambiguous id inc-host inc-dev epoch boot topology "},
+    {"dep", 5, " epoch boot topology "},
+    {"failover", 1, " key evidence trigger requester authorized "},
+    {"resolve", 4, " key "},
+    {"resume", 2, " key "},
+    {"failback", 3, " key topology policy "},
+    {"ack", 5, " key "},
+    {"effect", 8, " state-gen id inc-host inc-dev epoch boot "},
+    {"cancel", 1, " "},
+    {"fence", 3, " inc-host inc-dev "},
+    {"shutdown", 0, " "},
+};
+
+bool fits_command(const std::string& command, const Args& args) {
+  for (const CommandShape& shape : kCommandShapes) {
+    if (shape.name != command) {
+      continue;
+    }
+    for (const auto& flag : args.flags) {
+      if (shape.flags.find(" " + flag.first + " ") == std::string_view::npos) {
+        std::fprintf(stderr, "off: %s has no flag --%s\n", command.c_str(), flag.first.c_str());
+        return false;
+      }
+    }
+    if (args.positional.size() != shape.positional) {
+      std::fprintf(stderr, "off: %s takes %u arguments\n", command.c_str(),
+                   static_cast<unsigned>(shape.positional));
+      return false;
+    }
+    return true;
+  }
+  return true;  // an unknown command is reported where commands are run
 }
 
 bool transmit(Context& context, const off::WireRequest& request) {
@@ -202,23 +279,22 @@ bool transmit(Context& context, const off::WireRequest& request) {
   std::vector<u8> payload;
   const off::Reason encoded = off::encode_request(request, payload, context.max_frame);
   if (encoded != off::Reason::Ok) {
-    return false;
+    return refuse("the request does not fit into a frame");
   }
   frame.payload = std::move(payload);
   if (!context.channel->send_frame(frame)) {
-    return false;
+    return refuse("the connection ended before the request was sent");
   }
   off::Frame reply;
   off::Reason error = off::Reason::Ok;
   if (!context.channel->recv_frame(reply, error)) {
-    return false;
-  }
-  if (reply.kind != off::WireMessage::Response) {
-    return false;
+    return refuse("no answer: " + std::string(off::reason_code_text(error)));
   }
   off::WireResponse response;
-  if (off::decode_response(reply.payload.data(), reply.payload.size(), response) != off::Reason::Ok) {
-    return false;
+  if (reply.kind != off::WireMessage::Response || reply.correlation != frame.correlation ||
+      off::decode_response(reply.payload.data(), reply.payload.size(), response) !=
+          off::Reason::Ok) {
+    return refuse("the daemon sent something that is no answer to this request");
   }
   std::printf("%s\n", response.body.c_str());
   return off::reason_is_accept(response.status);
@@ -229,15 +305,6 @@ off::WireRequest make_request(off::WireRequestKind kind, u64 key) {
   request.kind = kind;
   request.key = key;
   return request;
-}
-
-bool body_ready(Context& context, off::WireRequest& request) {
-  // Bodies larger than the negotiated ceiling are refused before any socket
-  // write; the caller sees a stable refusal instead of a partial frame.
-  if (request.body.size() > context.max_frame) {
-    return false;
-  }
-  return true;
 }
 
 void print_usage() {
@@ -430,10 +497,10 @@ bool run_command(Context& context, const std::string& command, const Args& args)
     candidates = args.number("candidates", candidates, ok);
     evidence_age = args.number("evidence-max-age", evidence_age, ok);
     dependency_depth = args.number("dependency-depth", dependency_depth, ok);
-    const u64 degraded = args.number("allow-degraded", policy.allow_degraded_continuity ? 1 : 0, ok);
-    const u64 failback = args.number("allow-failback", policy.allow_failback ? 1 : 0, ok);
-    const u64 ambiguous =
-        args.number("require-operator-ambiguous", policy.require_operator_for_ambiguous ? 1 : 0, ok);
+    const bool degraded = args.boolean("allow-degraded", policy.allow_degraded_continuity, ok);
+    const bool failback = args.boolean("allow-failback", policy.allow_failback, ok);
+    const bool ambiguous =
+        args.boolean("require-operator-ambiguous", policy.require_operator_for_ambiguous, ok);
     if (!ok || max_attempts > 0xFFFFFFFFULL || max_plan_steps > 0xFFFFFFFFULL ||
         candidates > 0xFFFFFFFFULL || evidence_age > 0xFFFFFFFFULL ||
         dependency_depth > 0xFFFFFFFFULL) {
@@ -444,9 +511,9 @@ bool run_command(Context& context, const std::string& command, const Args& args)
     policy.max_fallback_candidates = static_cast<off::u32>(candidates);
     policy.evidence_max_age_ticks = static_cast<off::u32>(evidence_age);
     policy.dependency_max_depth = static_cast<off::u32>(dependency_depth);
-    policy.allow_degraded_continuity = degraded != 0;
-    policy.allow_failback = failback != 0;
-    policy.require_operator_for_ambiguous = ambiguous != 0;
+    policy.allow_degraded_continuity = degraded;
+    policy.allow_failback = failback;
+    policy.require_operator_for_ambiguous = ambiguous;
     off::WireRequest request = make_request(off::WireRequestKind::SetPolicy, 0);
     off::CanonicalWriter writer;
     encode(writer, policy);
@@ -636,7 +703,7 @@ bool run_command(Context& context, const std::string& command, const Args& args)
         return false;
       }
       failover.evidence = off::EvidenceId::from_value(args.number("evidence", 0, ok));
-      failover.operator_authorized = args.number("authorized", 0, ok) != 0;
+      failover.operator_authorized = args.boolean("authorized", false, ok);
     }
     if (!ok) {
       return false;
@@ -892,7 +959,12 @@ int run_tokens(Context& context, const std::vector<std::string>& tokens) {
   }
   const std::vector<std::string> rest(tokens.begin() + 1, tokens.end());
   Args args;
-  parse_args(rest, args);
+  if (!parse_args(rest, args)) {
+    return fail("a flag of " + command + " has no value or is given twice");
+  }
+  if (!fits_command(command, args)) {
+    return 1;
+  }
   return run_command(context, command, args) ? 0 : 1;
 }
 
@@ -935,6 +1007,11 @@ int run_script(Context& context, std::FILE* file) {
   char buffer[8192];
   while (std::fgets(buffer, static_cast<int>(sizeof(buffer)), file) != nullptr) {
     std::string line(buffer);
+    // The rest of a long line is not a command of its own.
+    while (line.back() != '\n' &&
+           std::fgets(buffer, static_cast<int>(sizeof(buffer)), file) != nullptr) {
+      line += buffer;
+    }
     const std::size_t comment = line.find('#');
     if (comment != std::string::npos) {
       line.resize(comment);

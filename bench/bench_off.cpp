@@ -126,7 +126,7 @@ void bench_ingest() {
     evidence.target.incarnation.device = off::Incarnation::from_value(1);
     evidence.failure_class = off::FailureClass::TargetUnresponsive;
     evidence.provenance.source = off::SourceName::literal("failrep");
-    evidence.provenance.sequence = off::EvidenceSeq::from_value(index + 1);
+    evidence.provenance.sequence = off::EvidenceSeq::from_value(static_cast<off::u64>(index) + 1U);
     evidence.provenance.epoch = fabric.view().epoch;
     evidence.provenance.boot = fabric.view().boot;
     evidence.topology_generation = off::TopologyGeneration::from_value(1);
@@ -167,7 +167,7 @@ void bench_ingest_volatile() {
     evidence.target.incarnation.device = off::Incarnation::from_value(1);
     evidence.failure_class = off::FailureClass::TargetUnresponsive;
     evidence.provenance.source = off::SourceName::literal("failrep");
-    evidence.provenance.sequence = off::EvidenceSeq::from_value(index + 1);
+    evidence.provenance.sequence = off::EvidenceSeq::from_value(static_cast<off::u64>(index) + 1U);
     evidence.provenance.epoch = fabric.view().epoch;
     evidence.provenance.boot = fabric.view().boot;
     evidence.topology_generation = off::TopologyGeneration::from_value(1);
@@ -221,7 +221,7 @@ void bench_placement_and_recovery() {
     evidence.provenance.source = off::SourceName::literal("failrep");
     // Each service is reported by the same source, so the sequence advances
     // per service; a source stream has to arrive in order.
-    evidence.provenance.sequence = off::EvidenceSeq::from_value(index + 1);
+    evidence.provenance.sequence = off::EvidenceSeq::from_value(static_cast<off::u64>(index) + 1U);
     evidence.provenance.epoch = fabric.view().epoch;
     evidence.provenance.boot = fabric.view().boot;
     evidence.topology_generation = off::TopologyGeneration::from_value(1);

@@ -34,6 +34,7 @@ Both configurations compile with zero warnings and pass the complete suite.
 | Adversarial | `tests/test_adversarial.cpp` | Malformed, truncated, oversized, impossible, future-generation input |
 | Concurrency | `tests/test_concurrency.cpp` | Serial vs concurrent equivalence, duplicate delivery, cancellation |
 | Independent process | `tests/test_process.cpp` | Spawns `offd` and `off` as child processes over real loopback sockets |
+| Contract | `tests/contract/` | One program per subject: request keys, qualification, recovery, restart, store, transport, tools |
 
 There are no timeouts anywhere. Every test synchronises on completed work: a
 protocol response frame, a joined thread, EOF, or a condition variable.

@@ -2,8 +2,19 @@
 // Licensed under the Apache License, Version 2.0.
 #include "testing.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace offtest {
 
@@ -38,7 +49,31 @@ Registrar::Registrar(const char* suite, const char* name, std::function<void()> 
   registry().push_back(Case{suite, name, std::move(body)});
 }
 
+namespace {
+
+/// The processes a test starts end with the test program, however it ends.
+void bind_children_to_this_process() {
+#if defined(_WIN32)
+  const HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+  ::AssignProcessToJobObject(job, ::GetCurrentProcess());
+#endif
+}
+
+}  // namespace
+
+int run_case(const std::string& name) {
+  std::vector<Case>& cases = registry();
+  cases.erase(std::remove_if(cases.begin(), cases.end(),
+                             [&name](const Case& test) { return test.name != name; }),
+              cases.end());
+  return cases.empty() ? 2 : run_all({});
+}
+
 int run_all(const std::string& filter) {
+  bind_children_to_this_process();
   int failures = 0;
   int executed = 0;
   for (const Case& test : registry()) {

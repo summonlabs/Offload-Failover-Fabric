@@ -12,13 +12,6 @@ namespace {
 
 using namespace offtest;
 
-off::Reason ingest_named(Fixture& fixture, const char* name) {
-  off::ServiceDescriptor descriptor;
-  descriptor.name = service_name(name);
-  descriptor.scope = fixture.scope;
-  return fixture.fabric.register_service(descriptor, fixture.topology_source, nullptr);
-}
-
 OFF_TEST(adversarial, malformed_service_and_target_identities_are_refused) {
   Fixture fixture;
   fixture.build();

@@ -38,14 +38,6 @@ void put_u64(std::vector<off::u8>& buffer, std::size_t offset, off::u64 value) {
   }
 }
 
-off::u32 read_u32(const off::u8* data) {
-  off::u32 value = 0;
-  for (int index = 0; index < 4; ++index) {
-    value = (value << 8U) | static_cast<off::u32>(data[index]);
-  }
-  return value;
-}
-
 /// Builds one journal frame exactly as documented, independently of the runtime.
 std::vector<off::u8> build_frame(off::RecordKind kind, off::u64 sequence,
                                   const std::vector<off::u8>& payload) {

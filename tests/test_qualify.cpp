@@ -10,31 +10,6 @@ namespace {
 
 using namespace offtest;
 
-void enroll_service(Fixture& fixture, const char* name, const off::CapabilitySet& required) {
-  off::ServiceDescriptor descriptor;
-  descriptor.name = service_name(name);
-  descriptor.scope = fixture.scope;
-  descriptor.statefulness = off::Statefulness::Stateless;
-  descriptor.required_capabilities = required;
-  OFF_CHECK(off::reason_is_accept(
-      fixture.fabric.register_service(descriptor, fixture.topology_source, nullptr)));
-}
-
-void observe_dependency(Fixture& fixture, const char* service, const char* dependency,
-                        off::DependencyHealth health, std::uint64_t sequence) {
-  off::DependencyObservation observation;
-  observation.service = service_name(service);
-  observation.dependency = service_name(dependency);
-  observation.health = health;
-  observation.provenance.source = fixture.dependency_source;
-  observation.provenance.sequence = off::EvidenceSeq::from_value(sequence);
-  const off::FabricView view = fixture.fabric.view();
-  observation.provenance.epoch = view.epoch;
-  observation.provenance.boot = view.boot;
-  observation.topology_generation = view.topology_generation;
-  OFF_CHECK(off::reason_is_accept(fixture.fabric.ingest_dependency(observation, nullptr)));
-}
-
 OFF_TEST(qualify, recovery_without_evidence_is_refused) {
   Fixture fixture;
   fixture.build();

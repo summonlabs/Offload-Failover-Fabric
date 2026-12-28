@@ -19,9 +19,12 @@
 #endif
 #include <fcntl.h>
 #include <io.h>
+#include <share.h>
 #include <sys/stat.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -129,6 +132,38 @@ void put_u64_at(std::vector<u8>& buffer, std::size_t offset, u64 value) {
 #endif
 }
 
+/// Opens a file by its own name, whatever characters it has. A file that is
+/// written has one writer: a second process on the same store would interleave
+/// its sequence numbers and make the journal unreadable for both.
+[[nodiscard]] std::FILE* open_binary(const std::filesystem::path& path, const char* mode) noexcept {
+#ifdef _WIN32
+  const wchar_t wide_mode[] = {static_cast<wchar_t>(mode[0]), L'b', L'\0'};
+  return ::_wfsopen(path.c_str(), wide_mode, mode[0] == 'r' ? _SH_DENYNO : _SH_DENYWR);
+#else
+  std::FILE* file = std::fopen(path.c_str(), mode);
+  if (file != nullptr && mode[0] == 'a' && ::flock(::fileno(file), LOCK_EX | LOCK_NB) != 0) {
+    std::fclose(file);
+    return nullptr;
+  }
+  return file;
+#endif
+}
+
+/// A file that was created or renamed is durable once its directory is.
+[[nodiscard]] bool sync_directory(const std::filesystem::path& directory) noexcept {
+#ifdef _WIN32
+  (void)directory;
+  return true;
+#else
+  const int handle = ::open(directory.c_str(), O_RDONLY);
+  if (handle < 0) {
+    return false;
+  }
+  const bool ok = ::fsync(handle) == 0;
+  return ::close(handle) == 0 && ok;
+#endif
+}
+
 [[nodiscard]] bool atomic_replace(const std::filesystem::path& from,
                                   const std::filesystem::path& to) noexcept {
 #ifdef _WIN32
@@ -162,7 +197,7 @@ void put_u64_at(std::vector<u8>& buffer, std::size_t offset, u64 value) {
 
 [[nodiscard]] bool read_entire_file(const std::filesystem::path& path, u64 max_bytes,
                                     std::vector<u8>& out) {
-  std::FILE* file = std::fopen(path.string().c_str(), "rb");
+  std::FILE* file = open_binary(path, "rb");
   if (file == nullptr) {
     return false;
   }
@@ -187,26 +222,27 @@ void put_u64_at(std::vector<u8>& buffer, std::size_t offset, u64 value) {
                                          std::size_t size) {
   std::filesystem::path temp = path;
   temp += ".tmp";
-  std::FILE* file = std::fopen(temp.string().c_str(), "wb");
+  std::error_code ignored;
+  std::FILE* file = open_binary(temp, "wb");
   if (file == nullptr) {
     return false;
   }
   if (size > 0 && std::fwrite(data, 1, size, file) != size) {
     std::fclose(file);
-    std::filesystem::remove(temp);
+    std::filesystem::remove(temp, ignored);
     return false;
   }
   if (!sync_file(file)) {
     std::fclose(file);
-    std::filesystem::remove(temp);
+    std::filesystem::remove(temp, ignored);
     return false;
   }
   std::fclose(file);
   if (!atomic_replace(temp, path)) {
-    std::filesystem::remove(temp);
+    std::filesystem::remove(temp, ignored);
     return false;
   }
-  return true;
+  return sync_directory(path.parent_path());
 }
 
 struct SnapshotHeader {
@@ -270,10 +306,9 @@ struct RawFrame {
 
 enum class ScanStatus : u8 { Clean, TornTail, Corrupt, VersionIncompatible, TooLarge };
 
-/// Streams a journal file, validating every frame. On TornTail the offset of the
-/// first unusable byte is reported. Corrupt means an unreadable frame was found
-/// while a later readable frame still existed, so no truncation is safe.
-[[nodiscard]] ScanStatus scan_journal(const std::filesystem::path& path, const Store::Options& options,
+/// Streams a journal file, validating every frame up to the first unusable one,
+/// whose offset is reported.
+[[nodiscard]] ScanStatus scan_frames(const std::filesystem::path& path, const Store::Options& options,
                                       std::vector<RawFrame>& frames, u64& bad_offset,
                                       u64& file_size) {
   frames.clear();
@@ -292,7 +327,7 @@ enum class ScanStatus : u8 { Clean, TornTail, Corrupt, VersionIncompatible, TooL
   if (file_size > read_bound) {
     return ScanStatus::TooLarge;
   }
-  std::FILE* file = std::fopen(path.string().c_str(), "rb");
+  std::FILE* file = open_binary(path, "rb");
   if (file == nullptr) {
     return ScanStatus::Corrupt;
   }
@@ -381,6 +416,45 @@ enum class ScanStatus : u8 { Clean, TornTail, Corrupt, VersionIncompatible, TooL
   }
   std::fclose(file);
   return ScanStatus::Clean;
+}
+
+/// True when an intact frame begins at the offset or behind it, or when that
+/// cannot be ruled out. The size bound and the known record kinds do not matter
+/// here: an intact frame was written on purpose.
+[[nodiscard]] bool intact_frame_from(const std::filesystem::path& path, u64 offset, u64 file_size) {
+  std::vector<u8> bytes;
+  if (!read_entire_file(path, file_size, bytes)) {
+    return true;
+  }
+  for (std::size_t at = static_cast<std::size_t>(offset);
+       at + kFrameHeaderBytes + kFrameTrailerBytes <= bytes.size(); ++at) {
+    if (read_u32(bytes.data() + at) != kFrameMagic) {
+      continue;
+    }
+    const std::size_t body = kFrameHeaderBytes + static_cast<std::size_t>(read_u32(bytes.data() + at + 8));
+    if (bytes.size() - at < body + kFrameTrailerBytes) {
+      continue;
+    }
+    if (crc32c(bytes.data() + at, body) == read_u32(bytes.data() + at + body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// On TornTail the offset of the first unusable byte is reported. Corrupt means
+/// that an unreadable frame was found while a later readable one still exists,
+/// so no truncation is safe: a damaged length alone would cut every commit
+/// behind it.
+[[nodiscard]] ScanStatus scan_journal(const std::filesystem::path& path, const Store::Options& options,
+                                      std::vector<RawFrame>& frames, u64& bad_offset,
+                                      u64& file_size) {
+  const ScanStatus status = scan_frames(path, options, frames, bad_offset, file_size);
+  if (status != ScanStatus::Corrupt && status != ScanStatus::TornTail) {
+    return status;
+  }
+  return intact_frame_from(path, bad_offset, file_size) ? ScanStatus::Corrupt
+                                                        : ScanStatus::TornTail;
 }
 
 [[nodiscard]] std::string generation_file_name(const char* prefix, u32 generation) {
@@ -580,8 +654,21 @@ std::optional<Store> Store::open(const Options& options, RecoveryReport& report,
     }
   }
 
+  if (ec) {
+    // What cannot be listed is not an empty store.
+    report.classification = RecoveryClass::Unavailable;
+    report.reason = Reason::StoreUnavailable;
+    return std::nullopt;
+  }
   report.snapshot_generation = has_snapshot ? best_snapshot : 0;
   report.journal_generation = has_journal ? best_journal : 0;
+  if (has_journal && best_journal > (has_snapshot ? best_snapshot : 1U)) {
+    // Every journal but the first one continues the snapshot of its own
+    // generation. An older snapshot lacks what was committed in between.
+    report.classification = RecoveryClass::Corrupt;
+    report.reason = Reason::SnapshotMissing;
+    return std::nullopt;
+  }
 
   if (has_snapshot) {
     std::vector<u8> frame;
@@ -669,6 +756,7 @@ std::optional<Store> Store::open(const Options& options, RecoveryReport& report,
   bool in_transaction = false;
   u64 transaction_id = 0;
   std::vector<Record> pending;
+  u64 transaction_offset = 0;
   u64 previous_sequence = 0;
   bool have_previous_sequence = false;
   for (const RawFrame& frame : frames) {
@@ -692,6 +780,7 @@ std::optional<Store> Store::open(const Options& options, RecoveryReport& report,
         return std::nullopt;
       }
       in_transaction = true;
+      transaction_offset = frame.offset;
       pending.clear();
       continue;
     }
@@ -731,7 +820,12 @@ std::optional<Store> Store::open(const Options& options, RecoveryReport& report,
     pending.push_back(Record{frame.kind, frame.payload});
   }
 
+  u64 usable_bytes = report.truncated_tail_repaired ? bad_offset : file_size;
   if (in_transaction) {
+    // The frames of the dropped transaction go as well. A transaction that began
+    // behind them would make the journal unreadable.
+    report.bytes_discarded += usable_bytes - transaction_offset;
+    usable_bytes = transaction_offset;
     ++report.transactions_dropped;
     report.reason = Reason::IncompleteTransactionDropped;
     if (report.classification == RecoveryClass::Empty ||
@@ -759,31 +853,27 @@ std::optional<Store> Store::open(const Options& options, RecoveryReport& report,
   if (!options.read_only) {
     const std::filesystem::path journal_path =
         options.directory / journal_file_name(journal_generation);
-    if (report.truncated_tail_repaired) {
-      if (!truncate_file(journal_path, bad_offset)) {
+    if (usable_bytes < file_size) {
+      if (!truncate_file(journal_path, usable_bytes)) {
         report.classification = RecoveryClass::Unavailable;
         report.reason = Reason::StoreUnavailable;
         return std::nullopt;
       }
     }
-    store.journal_ = std::fopen(journal_path.string().c_str(), "ab");
-    if (store.journal_ == nullptr) {
+    store.journal_ = open_binary(journal_path, "ab");
+    if (store.journal_ == nullptr || !sync_directory(options.directory)) {
       report.classification = RecoveryClass::Unavailable;
       report.reason = Reason::StoreUnavailable;
       return std::nullopt;
     }
-    store.journal_bytes_ = report.truncated_tail_repaired
-                               ? bad_offset
-                               : (has_journal && best_journal == journal_generation
-                                      ? file_size
-                                      : static_cast<u64>(0));
+    store.journal_bytes_ = usable_bytes;
     store.next_sequence_ = previous_sequence + 1;
     store.journal_generation_ = journal_generation;
   } else {
     store.journal_generation_ = journal_generation;
   }
 
-  report.bytes_accepted += report.truncated_tail_repaired ? bad_offset : file_size;
+  report.bytes_accepted += usable_bytes;
   return store;
 }
 
@@ -830,19 +920,38 @@ Reason Store::commit_transaction(const std::vector<Record>& records) {
       build_record_frame(RecordKind::CommitTransaction, sequence, commit_payload.data(),
                          commit_payload.size()));
 
+  u64 transaction_bytes = 0;
+  for (const std::vector<u8>& frame : frames) {
+    transaction_bytes += frame.size();
+  }
+  if (journal_bytes_ + transaction_bytes > options_.max_journal_bytes + kJournalSlackBytes) {
+    // The journal grows past its bound only while compaction fails, and open()
+    // reads no more than this.
+    return Reason::JournalCapacityExceeded;
+  }
   for (const std::vector<u8>& frame : frames) {
     if (std::fwrite(frame.data(), 1, frame.size(), journal_) != frame.size()) {
-      return Reason::PersistenceWriteFailed;
+      return take_back();
     }
   }
   if (!sync_file(journal_)) {
-    return Reason::PersistenceWriteFailed;
+    return take_back();
   }
-  for (const std::vector<u8>& frame : frames) {
-    journal_bytes_ += frame.size();
-  }
+  journal_bytes_ += transaction_bytes;
   next_sequence_ = sequence + 1U;
   return Reason::Ok;
+}
+
+Reason Store::take_back() {
+  // A part of the transaction may be in the file. The next one would follow it
+  // with the same sequence numbers, and the store could never be opened again.
+  // Without a clean end nothing more is written.
+  close();
+  const std::filesystem::path path = options_.directory / journal_file_name(journal_generation_);
+  if (truncate_file(path, journal_bytes_)) {
+    journal_ = open_binary(path, "ab");
+  }
+  return Reason::PersistenceWriteFailed;
 }
 
 Reason Store::compact(const u8* snapshot, std::size_t size) {
@@ -864,22 +973,31 @@ Reason Store::compact(const u8* snapshot, std::size_t size) {
     return Reason::PersistenceWriteFailed;
   }
 
-  close();
   const std::filesystem::path journal_path =
       options_.directory / journal_file_name(next_generation);
-  std::FILE* fresh = std::fopen(journal_path.string().c_str(), "wb");
-  if (fresh == nullptr) {
-    return Reason::PersistenceWriteFailed;
-  }
-  if (!sync_file(fresh)) {
+  std::FILE* fresh = open_binary(journal_path, "wb");
+  const bool created = fresh != nullptr && sync_file(fresh);
+  if (fresh != nullptr) {
     std::fclose(fresh);
+  }
+  fresh = created ? open_binary(journal_path, "ab") : nullptr;
+  if (fresh == nullptr || !sync_directory(options_.directory)) {
+    if (fresh != nullptr) {
+      std::fclose(fresh);
+    }
+    // The current journal goes on, unless the new snapshot stays: the next open
+    // would take that one and ignore every commit made from here on.
+    std::error_code journal_error;
+    std::error_code snapshot_error;
+    std::filesystem::remove(journal_path, journal_error);
+    std::filesystem::remove(snapshot_path, snapshot_error);
+    if (journal_error || snapshot_error) {
+      close();
+    }
     return Reason::PersistenceWriteFailed;
   }
-  std::fclose(fresh);
-  journal_ = std::fopen(journal_path.string().c_str(), "ab");
-  if (journal_ == nullptr) {
-    return Reason::PersistenceWriteFailed;
-  }
+  close();
+  journal_ = fresh;
   journal_bytes_ = 0;
   next_sequence_ = 1;
   snapshot_generation_ = next_generation;

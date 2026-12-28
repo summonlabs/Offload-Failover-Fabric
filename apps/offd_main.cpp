@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -62,8 +63,8 @@ bool parse_options(int argc, char** argv, Options& options) {
         return false;
       }
       const std::size_t colon = value.rfind(':');
-      if (colon == std::string::npos) {
-        return false;
+      if (colon == std::string::npos || colon == 0) {
+        return false;  // no host would mean every interface
       }
       off::u64 parsed = 0;
       if (!off::parse_decimal(value.substr(colon + 1), parsed) || parsed > 65535) {
@@ -177,6 +178,10 @@ struct Server {
   void register_connection(off::Socket* socket) {
     std::lock_guard<std::mutex> guard(connections_mutex);
     connections.push_back(socket);
+    if (stopping.load()) {
+      // It was still queued when the shutdown went through the live ones.
+      socket->interrupt();
+    }
   }
 
   void unregister_connection(off::Socket* socket) {
@@ -215,6 +220,15 @@ bool send_error(off::FrameChannel& channel, off::u64 correlation, off::Reason co
   reply.correlation = correlation;
   reply.payload = writer.buffer();
   return channel.send_frame(reply);
+}
+
+off::WireResponse refusal(off::Reason code) {
+  off::WireResponse response;
+  response.status = code;
+  response.accepted = false;
+  response.body = "{\"accepted\":false,\"status\":{\"code\":\"" +
+                  std::string(off::reason_code_text(code)) + "\"}}";
+  return response;
 }
 
 void serve_connection(Server& server, off::Socket socket) {
@@ -284,23 +298,35 @@ void serve_connection(Server& server, off::Socket socket) {
     off::WireRequest request;
     const off::Reason decoded =
         off::decode_request(frame.payload.data(), frame.payload.size(), request);
+    const bool shutdown =
+        decoded == off::Reason::Ok && request.kind == off::WireRequestKind::Shutdown;
     off::WireResponse response;
     if (decoded != off::Reason::Ok) {
-      response.status = decoded;
-      response.accepted = false;
-      response.body = "{\"accepted\":false,\"status\":{\"code\":\"" +
-                      std::string(off::reason_code_text(decoded)) + "\"}}";
+      response = refusal(decoded);
+    } else if (shutdown && !server.options.allow_remote_shutdown) {
+      response = refusal(off::Reason::NoAuthority);
     } else {
       const off::Reason executed = off::execute_request(server.fabric, request, response);
       if (response.body.empty()) {
-        response.status = executed;
-        response.body = "{\"accepted\":false,\"status\":{\"code\":\"" +
-                        std::string(off::reason_code_text(executed)) + "\"}}";
+        response = refusal(executed);
       }
     }
     std::vector<off::u8> payload;
     if (off::encode_response(response, payload, server.options.max_frame) != off::Reason::Ok) {
-      break;
+      // The answer does not fit into a frame. An operation is done all the same,
+      // and its outcome is told.
+      off::WireResponse brief = refusal(response.status == off::Reason::Ok
+                                            ? off::Reason::FrameTooLarge
+                                            : response.status);
+      if (response.status != off::Reason::Ok) {
+        brief.accepted = response.accepted;
+        brief.duplicate = response.duplicate;
+        brief.body = std::string("{\"accepted\":") + (response.accepted ? "true" : "false") +
+                     ",\"omitted\":\"FRAME_TOO_LARGE\"}";
+      }
+      if (off::encode_response(brief, payload, server.options.max_frame) != off::Reason::Ok) {
+        break;
+      }
     }
     off::Frame reply;
     reply.kind = off::WireMessage::Response;
@@ -309,7 +335,7 @@ void serve_connection(Server& server, off::Socket socket) {
     if (!channel.send_frame(reply)) {
       break;
     }
-    if (request.kind == off::WireRequestKind::Shutdown && server.options.allow_remote_shutdown) {
+    if (shutdown && response.accepted) {
       server.begin_shutdown();
       break;
     }
@@ -374,12 +400,26 @@ int main(int argc, char** argv) {
     });
   }
 
+  int status = 0;
+  std::size_t failed_accepts = 0;
   while (!server.stopping.load()) {
     std::string accept_error;
     std::optional<off::Socket> accepted = server.listener.accept(accept_error);
     if (!accepted.has_value()) {
+      if (server.stopping.load()) {
+        break;
+      }
+      // Running out of handles passes when a connection ends. A listener that
+      // never accepts again does not, and a daemon without one serves nobody.
+      if (++failed_accepts < 200) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        continue;
+      }
+      std::fprintf(stderr, "offd: %s\n", accept_error.c_str());
+      status = 5;
       break;
     }
+    failed_accepts = 0;
     server.accepted_connections.fetch_add(1);
     server.live_connections.fetch_add(1);
     if (!queue.push(std::move(*accepted))) {
@@ -391,11 +431,12 @@ int main(int argc, char** argv) {
     }
   }
 
-  server.listener.interrupt();
+  // Whatever ended the loop, no worker may stay in a receive.
+  server.begin_shutdown();
   queue.close();
   for (std::thread& worker : workers) {
     worker.join();
   }
   (void)server.fabric.close();
-  return 0;
+  return status;
 }
